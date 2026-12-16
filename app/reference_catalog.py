@@ -5,16 +5,18 @@ from datetime import datetime, timedelta, timezone
 import json
 import sqlite3
 import sys
+import os
 from pathlib import Path
 
 import engine
+from linux_credentials import CredentialError, read_credential, text_field
 from history import run_lock
-from suppliers import MARKET_ID, title
+from suppliers import G2A_ID, title
 import validated as v
 
 
-FILENAME = "market-reference.sqlite3"
-DEFAULT_MINIMUM = 16
+FILENAME = "g2a-reference.sqlite3"
+DEFAULT_MINIMUM = 15
 MAX_AGE = timedelta(days=7)
 SETTING = "reference_min_monthly_sales"
 SCHEMA = """
@@ -188,29 +190,61 @@ class Catalog:
         return {"reused_ranking": False, **saved}
 
 
+def fetch_ranking(minimum, interval, max_pages):
+    info = read_credential("marketplace.json") if os.environ.get("CREDENTIALS_DIRECTORY") else os.environ
+    try:
+        seller = tuple(text_field(info.get(key)) for key in ("G2A_CLIENT_ID", "G2A_CLIENT_SECRET"))
+    except ValueError:
+        raise CredentialError("g2a_seller_fields_invalid") from None
+    client = v.Client("", seller, None, interval=interval, attempts=1)
+
+    def get(label, path, params):
+        if v.now() >= client.expires:
+            return None, "G2A token expired during refresh", v.now()
+        return client.g2a_request(label, path, params, headers={"Authorization": "Bearer " + client.access})
+
+    try:
+        ok, status = client.login()
+        if not ok:
+            return {"error": f"G2A seller authorization failed ({status})"}
+        return engine.read_ranked_demand(get, minimum=minimum, max_pages=max_pages)
+    finally:
+        client.close_g2a()
+
+
 def main(argv=None, *, fetch=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--state-dir", type=Path, required=True)
     commands = parser.add_subparsers(dest="command", required=True)
     refresh = commands.add_parser("refresh")
     refresh.add_argument("--config", type=Path, required=True)
-    refresh.add_argument("--force-fixture", action="store_true")
+    refresh.add_argument("--live", action="store_true", help="Allow a fresh authorized G2A ranking")
+    refresh.add_argument("--force-live", action="store_true")
+    refresh.add_argument("--max-pages", type=int, choices=range(1, 1001), default=150, metavar="1..1000")
     commands.add_parser("current")
     commands.add_parser("changes")
     history = commands.add_parser("history")
     history.add_argument("sku")
     args = parser.parse_args(argv)
-    if args.command == "history" and not MARKET_ID.fullmatch(args.sku):
+    if args.command == "history" and not G2A_ID.fullmatch(args.sku):
         parser.error("history requires a native Market product ID")
     try:
         if args.command == "refresh":
             config = json.loads(args.config.read_text(encoding="utf-8-sig"))
             minimum = configured_minimum(config)
+            interval = config.get("request_interval_seconds", .25)
+            if type(interval) not in {float, int} or not .25 <= interval <= 60:
+                raise ValueError("Set a valid request interval from .25 to 60 seconds")
+            if args.force_live and not args.live:
+                parser.error("--force-live requires --live")
             def unavailable(_):
                 raise ValueError("No reusable ranking. Run the offline fixture scan to collect observations.")
 
             with run_lock(args.state_dir), closing(Catalog(args.state_dir, writable=True)) as catalog:
-                data = catalog.refresh(minimum, fetch or unavailable, v.now, force=args.force_fixture)
+                reader = fetch
+                if reader is None:
+                    reader = (lambda n: fetch_ranking(n, interval, args.max_pages)) if args.live else unavailable
+                data = catalog.refresh(minimum, reader, v.now, force=args.force_live)
         else:
             with closing(Catalog(args.state_dir)) as catalog:
                 if args.command == "history":

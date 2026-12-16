@@ -7,20 +7,20 @@ from decimal import ROUND_DOWN
 from typing import Mapping
 
 import validated as v
-from suppliers import MARKET_ID, Supplier, marketplace_title, title
+from suppliers import G2A_ID, Supplier, marketplace_title, title
 
 D = v.D
-STANDARD = {"standard_rate": "0.085", "standard_fixed_eur": "0.55"}
+STANDARD = {"standard_rate": "0.099", "standard_fixed_eur": "0.40"}
 WINDOWS = (90, 30, 7)
-OWN = {"fixture internal seller"}
-MIN_SALES = 11
-MIN_WEEKLY_SALES = 4
-MIN_MARGIN = D("-7")
+OWN = set()
+MIN_SALES = 10
+MIN_WEEKLY_SALES = 3
+MIN_MARGIN = D("-5")
 NEAR = "NEAR PROFITABLE"
 OPPORTUNITIES = v.POSITIVE | {NEAR}
 TRACKED = {"positive", "near", "lost"}
-MIN_SUPPLIER_RATING = D("3.85")
-DEMAND_ROUTE = "/demand/ranking"
+MIN_SUPPLIER_RATING = D("4.00")
+DEMAND_ROUTE = "/v3/sales/bestsellers"
 DEMAND_PAGE_SIZE = 100
 DEMAND_BATCH_SIZE = 25
 
@@ -29,8 +29,8 @@ def promotion_terms(path):
     result = {}
     for term in v.csvread(path):
         sku = term["product_id"]
-        if not MARKET_ID.fullmatch(sku) or sku in result:
-            raise ValueError("Invalid or duplicate promotion Market ID")
+        if not G2A_ID.fullmatch(sku) or sku in result:
+            raise ValueError("Invalid or duplicate promotion G2A ID")
         v.validate_fees(term, "promo")
         cap = v.positive(term["cap_eur"])
         start, end = (datetime.fromisoformat(term[key]) for key in ("starts_cet", "ends_cet"))
@@ -47,9 +47,9 @@ def grouped_candidates(catalog, terms, mode, previous, last_checks, archive, lim
     eligible = {sku for sku, term in terms.items() if v.promo_active(term, v.now())}
     counts = Counter()
     for entry in catalog["entries"]:
-        sku = entry["market_id"]
-        if (not include_unrecognized and entry["market_name"]
-                and not title(entry["market_name"], metadata=entry.get("market_metadata"))):
+        sku = entry["g2a_id"]
+        if (not include_unrecognized and entry["g2a_name"]
+                and not title(entry["g2a_name"], metadata=entry.get("g2a_metadata"))):
             counts["outside_marketplace_scope"] += 1
             continue
         all_candidates[sku].append(entry)
@@ -75,7 +75,7 @@ def grouped_candidates(catalog, terms, mode, previous, last_checks, archive, lim
     else:
         universe = set(all_candidates)
     counts.update(promotion_active_ids=len(eligible),
-                  promotion_without_supplier_candidate=len(eligible - all_candidates.keys()),
+                  promotion_without_keybin_candidate=len(eligible - all_candidates.keys()),
                   tracked_prior=len(tracked), archived_watch=len(watch), discovery_universe=len(universe))
 
     def rank(sku):
@@ -86,7 +86,7 @@ def grouped_candidates(catalog, terms, mode, previous, last_checks, archive, lim
         for item in all_candidates[sku]:
             bulk, cost = (v.number(item.get(key)) for key in ("bulk_base", "supplier_hint"))
             if bulk is not None and cost is not None:
-                estimates.append(bulk * D("0.901") - D("0.55") - cost)
+                estimates.append(bulk * D("0.901") - D("0.40") - cost)
             observed = v.number(item.get("archived_30d"))
             if observed is not None:
                 demand = observed
@@ -171,7 +171,7 @@ def sales_record(item):
     item = v.obj(item)
     sku = str(item.get("productId"))
     sold, name = item.get("soldItemsQuantity"), item.get("productName")
-    if not MARKET_ID.fullmatch(sku) or type(sold) is not int or sold < 0 or not isinstance(name, str) or not name.strip():
+    if not G2A_ID.fullmatch(sku) or type(sold) is not int or sold < 0 or not isinstance(name, str) or not name.strip():
         return None
     return sku, (sold, name)
 
@@ -191,7 +191,7 @@ def demand_batch(client, ids, windows=WINDOWS):
     for window in windows:
         rows, pages, total = {}, [], None
         for page in range(1, 6):
-            payload, status, at = client.get("Market demand", DEMAND_ROUTE, {
+            payload, status, at = client.get("G2A demand", DEMAND_ROUTE, {
                 "daysNumber": window, "page": page, "itemsPerPage": DEMAND_PAGE_SIZE, "productIds[]": list(ids),
             })
             meta = v.obj(v.obj(payload).get("meta"))
@@ -245,7 +245,7 @@ def read_ranked_demand(get, *, minimum=MIN_SALES, max_pages=1000):
     """Return the unfiltered 30-day ranking through the first below-cutoff row's page."""
     seen, at, total, previous, duplicates = {}, None, None, None, 0
     for page in range(1, max_pages + 1):
-        payload, status, observed = get("Market demand", DEMAND_ROUTE, {
+        payload, status, observed = get("G2A demand", DEMAND_ROUTE, {
             "daysNumber": 30, "page": page, "itemsPerPage": DEMAND_PAGE_SIZE,
         })
         body = v.obj(payload)
@@ -313,24 +313,24 @@ def display_demand(client, rows):
 
 def preflight(client, supplier, product):
     sku = product["product_id"]
-    _, inventory = supplier.inventory(product["supplier_product_id"], sku, product["product_name"])
-    checks = {"SampleSupplier embedded product and exact mapping": {
+    _, inventory = supplier.inventory(product["keybin_product_id"], sku, product["product_name"])
+    checks = {"Keybin embedded product and exact mapping": {
         "ok": inventory["status"] in {"Complete", "Unavailable"}, "detail": inventory["reason"] or "Complete"}}
     if inventory["http"] == 403:
-        for name in ("Marketplace session", "Market US retail", "Market seller pricing simulation"):
-            checks[name] = {"ok": False, "detail": "Skipped after SampleSupplier HTTP 403"}
+        for name in ("G2A seller OAuth", "G2A US retail", "G2A seller pricing simulation"):
+            checks[name] = {"ok": False, "detail": "Skipped after Keybin HTTP 403"}
         return checks
     auth, code = client.login()
-    checks["Marketplace session"] = {"ok": auth, "detail": f"HTTP {code}"}
+    checks["G2A seller OAuth"] = {"ok": auth, "detail": f"HTTP {code}"}
     if not auth:
-        checks.update({"Market US retail": {"ok": False, "detail": "Skipped after session failure"},
-                       "Market seller pricing simulation": {"ok": False, "detail": "Skipped after session failure"}})
+        checks.update({"G2A US retail": {"ok": False, "detail": "Skipped after OAuth failure"},
+                       "G2A seller pricing simulation": {"ok": False, "detail": "Skipped after OAuth failure"}})
         return checks
-    retail = v.retail_read(client, sku, OWN)
-    checks["Market US retail"] = {"ok": retail["retail_status"] == "Complete", "detail": retail["retail_status"]}
-    probe = retail.get("market_cheapest_base_eur", D("12.00")).quantize(v.CENT, ROUND_DOWN)
-    trial = v.simulation(client, sku, probe if probe > 0 else D("12.00"), {})
-    checks["Market seller pricing simulation"] = {"ok": v.valid_simulation(trial),
+    retail = v.retail_read(client, sku, getattr(client, "own_sellers", OWN))
+    checks["G2A US retail"] = {"ok": retail["retail_status"] == "Complete", "detail": retail["retail_status"]}
+    probe = retail.get("market_cheapest_base_eur", D("14.29")).quantize(v.CENT, ROUND_DOWN)
+    trial = v.simulation(client, sku, probe if probe > 0 else D("14.29"), {})
+    checks["G2A seller pricing simulation"] = {"ok": v.valid_simulation(trial),
                                               "detail": f"HTTP {trial['simulation_http']}"}
     return checks
 
@@ -492,16 +492,16 @@ def evaluate(client, suppliers: Mapping[str, Supplier], sku, candidates, demand,
              tracked=False, minimum_supplier_rating=MIN_SUPPLIER_RATING, withdrawal_rate=v.DEFAULT_WITHDRAWAL_RATE):
     counts, names = demand["counts"], demand["names"]
     best_name = names.get(30) or names.get(90) or names.get(7)
-    known_names = {marketplace_title(row["market_name"], candidates, sku) for row in candidates if row.get("market_name")}
-    row = {"sku": sku, "name": best_name or next((r["market_name"] for r in candidates if r.get("market_name")), sku),
+    known_names = {marketplace_title(row["g2a_name"], candidates, sku) for row in candidates if row.get("g2a_name")}
+    row = {"sku": sku, "name": best_name or next((r["g2a_name"] for r in candidates if r.get("g2a_name")), sku),
            "candidates": candidates, "demand": demand, "supplier_checks": [], "listings": [],
            "reserve": reserve, "term": term, "activation": "UNVERIFIED", "withdrawal_fee_rate": withdrawal_rate,
            "eligibility_policy": 1}
     if not candidates:
-        return {**row, "status": "Mapping failure", "reason": "No direct SampleSupplier candidate found"}
+        return {**row, "status": "Mapping failure", "reason": "No direct Keybin candidate found"}
     identity = marketplace_title(row["name"], candidates, sku)
     if best_name and (not identity or any(marketplace_title(name, candidates, sku) != identity for name in names.values())):
-        return {**row, "status": "Mapping failure", "reason": "Market demand titles conflict or are outside PC Steam keys"}
+        return {**row, "status": "Mapping failure", "reason": "G2A demand titles conflict or are outside PC Steam keys"}
     eligibility = demand_eligibility(demand)
     if eligibility:
         status, reason = eligibility
@@ -544,7 +544,7 @@ def evaluate(client, suppliers: Mapping[str, Supplier], sku, candidates, demand,
         status = "Supplier rating missing" if has_missing else "Supplier rating below minimum"
         return {**row, "status": status, "reason": "No live offer meets the supplier rating policy"}
     inventory = eligible
-    retail = v.retail_read(client, sku, OWN)
+    retail = v.retail_read(client, sku, getattr(client, "own_sellers", OWN))
     row["retail"] = retail
     if retail["retail_status"] != "Complete":
         return {**row, "status": "Incomplete", "reason": retail["retail_status"]}

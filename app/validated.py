@@ -1,21 +1,41 @@
 """US retail and proceeds code adapted from the authenticated validation runner."""
 
+import time
 from email.utils import parsedate_to_datetime
+from http.client import HTTPException, HTTPSConnection, IncompleteRead
 from pathlib import Path
 import csv
+import getpass
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import threading
+import warnings
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal as D, InvalidOperation, ROUND_DOWN, ROUND_HALF_UP
+from urllib.error import HTTPError, URLError
+from urllib.parse import urlencode
+from urllib.request import HTTPRedirectHandler, Request, build_opener, getproxies, proxy_bypass
 
+from redaction import remember, scrub
 
 ROOT = Path(__file__).resolve().parent
+G2A = "https://api.g2a.com"
+KEYBIN = "https://api.keybin.net"
 MARKET = "US"
 CENT = D("0.01")
-BUYER_RATE = D("0.003")
+BUYER_RATE = D("0.0025")
 FRESH = timedelta(minutes=10)
 POSITIVE = {"STANDARD", "PROMO ENHANCED", "PROMO ONLY"}
 CONFIRMED_NEGATIVE = "Confirmed nonpositive"
 AUTH_FAILURES = {401, 403}
-DEFAULT_WITHDRAWAL_RATE = D("0.018")
+DEFAULT_WITHDRAWAL_RATE = D("0.01")
+G2A_TIMEOUT = 15
+G2A_RESPONSE_LIMIT = 8_000_000
+CREDENTIAL_NAMES = {"G2A_CLIENT_ID", "G2A_CLIENT_SECRET", "KEYBIN_API_TOKEN", "KEYBIN_TOKEN", "KEYBIN_PERSONAL_TOKEN"}
 
 
 def now():
@@ -49,7 +69,7 @@ def csvread(path):
 
 
 def retry_delay(status, header, attempt):
-    if status not in {429, 500, 502, 503, 504, "Market network error", "SampleSupplier transport error"}:
+    if status not in {429, 500, 502, 503, 504, "G2A network error", "Keybin transport error"}:
         return None
     if not header:
         return 2 ** attempt
@@ -71,6 +91,243 @@ def has_access_denial(client):
     ))
 
 
+class NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+class Client:
+    def __init__(self, keybin, seller, pwsh, interval=0.25, attempts=4, *, keybin_contract=None):
+        self.keybin_contract = keybin_contract
+        self.keybin, self.seller, self.pwsh = keybin, seller, pwsh
+        remember(keybin, *seller)
+        self.access = None
+        self.expires = now()
+        self.calls = []
+        self.calls_lock = threading.Lock()
+        self.denied = {}
+        self.opener = build_opener(NoRedirect())
+        self.https_proxy = getproxies().get("https")
+        self.g2a_connection = None
+        self.g2a_authority = None
+        self.interval = interval
+        self.attempts = attempts
+        self.keybin_edge_block = False
+        self.last_request = {}
+        self.before_request = None
+
+    def pace(self, group):
+        tick = time.perf_counter()
+        before = time.monotonic()
+        delay = self.last_request.get(group, 0) + self.interval - before
+        if delay > 0:
+            time.sleep(delay)
+        self.last_request[group] = time.monotonic()
+        return time.perf_counter() - tick
+
+    def record(self, label, route, query, status, started=None, elapsed=0.0, pacing=0.0, retry_wait=0.0, attempt=0,
+               **transport):
+        at = now()
+        timing = {} if started is None else dict(
+            started_at_utc=started, duration_ms=round(elapsed * 1000, 3), pacing_ms=round(pacing * 1000, 3),
+            retry_wait_ms=round(retry_wait * 1000, 3), attempt=attempt + 1)
+        with self.calls_lock:
+            self.calls.append(scrub(dict(request=label, route=route, params=query, status=status,
+                                         checked_at_utc=at, **timing, **transport)))
+        return at
+
+    def take_calls(self):
+        with self.calls_lock:
+            calls, self.calls = self.calls, []
+        return calls
+
+    def keybin_product(self, product_id):
+        if not re.fullmatch(r"[A-Za-z0-9]{1,32}", product_id):
+            raise ValueError("Invalid supplier product identifier")
+        return self.keybin_lookup("product", "id", product_id)
+
+    def keybin_page(self, page):
+        if type(page) is not int or not 1 <= page <= 10000:
+            raise ValueError("Invalid supplier catalog page")
+        return self.keybin_lookup("catalog", "page", page)
+
+    def keybin_lookup(self, operation, field, value):
+        if self.keybin_contract is None:
+            return None, "Keybin contract unavailable", now()
+        spec = self.keybin_contract[operation]
+        path = spec["path"].replace("{" + field + "}", str(value))
+        query = spec["query"].replace("{" + field + "}", str(value))
+        args = {field: value, "route": path, "query": query, "header": self.keybin_contract["token_header"]}
+        return self.keybin_read(args, path, query)
+
+    def keybin_transport(self, args):
+        result = subprocess.run(
+            [self.pwsh, "-NoProfile", "-NonInteractive", "-File", str(ROOT / "keybin-read.ps1")],
+            input=json.dumps({**args, "token": self.keybin}),
+            encoding="utf-8", capture_output=True, timeout=36, check=True,
+            env={k: v for k, v in os.environ.items() if k.upper() not in CREDENTIAL_NAMES},
+        )
+        return result.stdout
+
+    def keybin_read(self, args, path, query):
+        if "Keybin" in self.denied:
+            return None, self.denied["Keybin"], now()
+        retry_wait = 0.0
+        for attempt in range(self.attempts):
+            pacing = self.pace("Keybin")
+            if self.before_request is not None:
+                self.before_request("Keybin", path, query)
+            started, tick = now(), time.perf_counter()
+            status, data, header = "Keybin transport error", None, None
+            try:
+                envelope = json.loads(self.keybin_transport(args))
+                status, header = envelope["status"], envelope.get("retryAfter")
+                if type(status) is not int and status not in ("Keybin transport error", "Keybin response exceeds size limit"):
+                    raise ValueError("Unexpected Keybin transport status")
+                self.keybin_edge_block = status == 403 and envelope.get("edgeBlock") is True
+                if status == 200:
+                    data = json.loads(envelope["body"], parse_float=D)
+            except (OSError, UnicodeError, subprocess.SubprocessError):
+                status = "Keybin transport error"
+            except (ValueError, TypeError, KeyError):
+                status = "Invalid Keybin JSON"
+            at = self.record("Keybin product" if "id" in args else "Keybin catalog", KEYBIN + path, query, status,
+                             started, time.perf_counter() - tick, pacing, retry_wait, attempt)
+            delay = retry_delay(status, header, attempt)
+            if delay is None or attempt == self.attempts - 1:
+                break
+            tick = time.perf_counter()
+            time.sleep(delay)
+            retry_wait = time.perf_counter() - tick
+        if status in AUTH_FAILURES | {429}:
+            self.denied["Keybin"] = f"Keybin requests stopped after HTTP {status}"
+        return data, status, at
+
+    def g2a_request(self, label, path, params=(), form=None, headers=None):
+        oauth = path == "/oauth/token" and form is not None
+        read = form is None and (path in {"/v3/sales/bestsellers", "/v3/pricing/simulations"}
+                                or re.fullmatch(r"/v3/products/[0-9]{14}/offers", path))
+        if not (oauth or read):
+            raise ValueError("Unsupported G2A operation")
+        query = urlencode(params, doseq=True)
+        route = G2A + path
+        body = urlencode(form).encode() if form is not None else None
+        request = Request(route + ("?" + query if query else ""), data=body,
+                          headers={"Accept": "application/json", **(headers or {})})
+        retry_wait = 0.0
+        for attempt in range(self.attempts):
+            pacing = self.pace("G2A")
+            if self.before_request is not None:
+                self.before_request("G2A", path, query)
+            started, tick = now(), time.perf_counter()
+            status, result, header = "G2A network error", None, None
+            transport = {}
+            try:
+                status, header, data = self.g2a_exchange(request, transport)
+                if status == 200:
+                    if len(data) <= G2A_RESPONSE_LIMIT:
+                        result = json.loads(data, parse_float=D)
+                    else:
+                        status = "G2A response exceeds size limit"
+            except HTTPError as exc:
+                status, header = exc.code, exc.headers.get("Retry-After")
+                exc.close()
+            except (HTTPException, OSError):
+                self.close_g2a()
+                status = "G2A network error"
+            except (UnicodeError, ValueError):
+                self.close_g2a()
+                status = "Invalid G2A JSON"
+            at = self.record(label, route, query, status, started, time.perf_counter() - tick, pacing, retry_wait,
+                             attempt, **transport)
+            delay = retry_delay(status, header, attempt)
+            if delay is None or attempt == self.attempts - 1:
+                break
+            tick = time.perf_counter()
+            time.sleep(delay)
+            retry_wait = time.perf_counter() - tick
+        return result, status, at
+
+    def close_g2a(self):
+        if self.g2a_connection is not None:
+            self.g2a_connection.close()
+            self.g2a_connection = None
+
+    def g2a_exchange(self, request, transport):
+        # Production connects directly. Preserve urllib's behavior for explicitly configured HTTPS proxies.
+        if self.https_proxy and not proxy_bypass(request.host):
+            transport["g2a_connection"] = "proxy"
+            with self.opener.open(request, timeout=G2A_TIMEOUT) as response:
+                return response.status, response.headers.get("Retry-After"), response.read(G2A_RESPONSE_LIMIT + 1)
+
+        if self.g2a_connection is None or self.g2a_authority != request.host:
+            self.close_g2a()
+            self.g2a_connection = HTTPSConnection(request.host, timeout=G2A_TIMEOUT)
+            self.g2a_authority = request.host
+        connection = self.g2a_connection
+        transport["g2a_connection"] = "reused"
+        transport["g2a_connect_ms"] = 0.0
+        if connection.sock is None:
+            transport["g2a_connection"] = "new"
+            started = time.perf_counter()
+            try:
+                connection.connect()
+            finally:
+                transport["g2a_connect_ms"] = round((time.perf_counter() - started) * 1000, 3)
+
+        headers = dict(request.header_items())
+        headers.setdefault("User-agent", self.opener.addheaders[0][1])
+        if request.data is not None:
+            headers.setdefault("Content-type", "application/x-www-form-urlencoded")
+        connection.request(request.get_method(), request.selector, body=request.data, headers=headers)
+        with connection.getresponse() as response:
+            status, retry_after = response.status, response.headers.get("Retry-After")
+            if status != 200:
+                self.close_g2a()
+                return status, retry_after, b""
+            data = response.read(G2A_RESPONSE_LIMIT + 1)
+            if len(data) > G2A_RESPONSE_LIMIT:
+                self.close_g2a()
+            elif response.length or not response.isclosed():
+                # A short response must never leave unread bytes on a persistent socket.
+                raise IncompleteRead(data)
+            return status, retry_after, data
+
+    def login(self):
+        client_id, client_secret = self.seller
+        data, status, at = self.g2a_request("G2A seller login", "/oauth/token", form={
+            "grant_type": "client_credentials", "client_id": client_id, "client_secret": client_secret,
+        })
+        access = obj(data).get("access_token")
+        if status != 200 or not isinstance(access, str) or not access.strip() or "\n" in access or "\r" in access:
+            self.denied["G2A"] = f"G2A seller OAuth failed ({status})"
+            return False, status
+        lifetime = obj(data).get("expires_in")
+        seconds = lifetime if type(lifetime) is int and 0 < lifetime <= 86400 else 300
+        remember(access)
+        self.access, self.expires = access, at + timedelta(seconds=max(1, seconds - 10))
+        return True, status
+
+    def get(self, label, path, params):
+        if "G2A" in self.denied:
+            return None, self.denied["G2A"], now()
+        if self.access is None or now() >= self.expires:
+            ok, status = self.login()
+            if not ok:
+                return None, status, now()
+        result, status, at = self.g2a_request(label, path, params,
+                                             headers={"Authorization": "Bearer " + self.access})
+        if status == 401:
+            ok, login_status = self.login()
+            if not ok:
+                return None, login_status, now()
+            result, status, at = self.g2a_request(label, path, params,
+                                                 headers={"Authorization": "Bearer " + self.access})
+        if status in AUTH_FAILURES | {429}:
+            self.denied["G2A"] = f"G2A requests stopped after HTTP {status}"
+        return result, status, at
+
+
 def matching_final(offer):
     retail = obj(obj(offer.get("price")).get("retail"))
     base = obj(retail.get("base"))
@@ -88,7 +345,7 @@ def retail_read(client, product_id, own_sellers):
     first = at = now()
     status = "Incomplete US retail pagination"
     for page in range(1, 201):
-        data, code, at = client.get("Retail US", f"/market/products/{product_id}/offers",
+        data, code, at = client.get("Retail US", f"/v3/products/{product_id}/offers",
                                     {"countryCode": MARKET, "visibility": "retail", "page": page, "itemsPerPage": 100})
         if code != 200 or not isinstance(data, dict):
             status = f"US retail read failed ({code})"
@@ -135,12 +392,12 @@ def retail_read(client, product_id, own_sellers):
 
 def simulation(client, product_id, base, cache):
     if base not in cache:
-        result, status, at = client.get("Seller simulation", "/pricing/simulations",
+        result, status, at = client.get("Seller simulation", "/v3/pricing/simulations",
                                         {"productId": product_id, "price": str(base)})
         body = obj(result)
         cache[base] = dict(product_id=product_id, tested_base_eur=base, simulation_http=status,
                            simulation_at=at, other_income_eur=number(obj(body.get("income")).get("OTHER")),
-                           other_buyer_eur=positive(obj(body.get("buyerPrice")).get("OTHER")),
+                           other_buyer_eur=positive(obj(body.get("finalePrice")).get("OTHER")),
                            business_income_eur=number(obj(body.get("businessIncome")).get("ALL")))
     return cache[base]
 
@@ -275,4 +532,22 @@ def with_standard_comparison(chosen, complete):
 def validate_fees(row, prefix):
     rate, fixed = (number(row[f"{prefix}_{name}"]) for name in ("rate", "fixed_eur"))
     if rate is None or not 0 <= rate < 1 or fixed is None or fixed < 0:
-        raise ValueError("Invalid Market fee model")
+        raise ValueError("Invalid G2A fee model")
+
+
+def secret(names, prompt):
+    for name in names:
+        value = os.environ.get(name, "").strip()
+        if value:
+            return value
+    if not sys.stdin.isatty():
+        raise SystemExit("Use an interactive terminal with hidden input or authorized process credentials.")
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", getpass.GetPassWarning)
+        try:
+            value = getpass.getpass(prompt).strip()
+        except (getpass.GetPassWarning, EOFError):
+            raise SystemExit("Hidden input unavailable. Use a terminal with hidden input.") from None
+    if not value:
+        raise SystemExit("Missing credential. Live validation did not run.")
+    return value

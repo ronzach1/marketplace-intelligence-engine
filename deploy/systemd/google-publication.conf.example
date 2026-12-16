@@ -1,0 +1,2 @@
+[Service]
+LoadCredentialEncrypted=google.json:/etc/marketplace-engine/credentials/google.cred

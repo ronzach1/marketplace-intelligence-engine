@@ -6,7 +6,7 @@ import engine
 import validated as v
 from history import estimate_daily_sales, restore_opportunity
 from sheets import SheetsPublisher
-from publication_errors import PublicationError
+from sheets_auth import GooglePublicationError
 
 
 EXCLUSIONS = {"Unavailable", "Demand below threshold", "Supplier rating below minimum",
@@ -21,7 +21,7 @@ def current_policy(payload, withdrawal_rate):
     report = json.loads(payload)[0]
     return (report.get("workbook_policy") == WORKBOOK_POLICY
             and report.get("withdrawal_evidence_policy") == WITHDRAWAL_EVIDENCE_POLICY
-            and v.number(report.get("market_withdrawal_fee_rate")) == withdrawal_rate)
+            and v.number(report.get("g2a_withdrawal_fee_rate")) == withdrawal_rate)
 
 
 def eligible(report):
@@ -36,11 +36,11 @@ def enqueue(db, report, marker):
 
 
 def record_failure(job, history, run_id, error):
-    if isinstance(error, PublicationError):
+    if isinstance(error, GooglePublicationError):
         diagnostic = error.diagnostic()
         history.publication(run_id, "FAILED", json.dumps(diagnostic, sort_keys=True))
-        job.update(publication="failed", reason=str(error), publication_error=diagnostic)
-        print(json.dumps({"job_id": job.result.get("job_id"), "publication_error": diagnostic}), flush=True)
+        job.update(publication="failed", reason=str(error), google_error=diagnostic)
+        print(json.dumps({"job_id": job.result.get("job_id"), "google_error": diagnostic}), flush=True)
     else:
         history.publication(run_id, "FAILED", job.result["stage"])
         job.update(publication="failed", reason=job.result["stage"])
@@ -100,7 +100,7 @@ def publish_pending(job, history, minimum_rating, withdrawal_rate=v.DEFAULT_WITH
             db.execute("DELETE FROM publication_work WHERE run_id<=?", (run_id,))
         job.update(publication="superseded")
         return True
-    job.update(run_id=run_id, stage="publication_transport", publication="attempting", reason=None, publication_error=None)
+    job.update(run_id=run_id, stage="publication_transport", publication="attempting", reason=None, google_error=None)
 
     def acknowledge(marker, run_id, prior_policy=False, replacement=None):
         payload, = db.execute("SELECT payload FROM publication_work WHERE marker=?", (marker,)).fetchone()
@@ -161,7 +161,7 @@ def publish_pending(job, history, minimum_rating, withdrawal_rate=v.DEFAULT_WITH
             report["near_count"] = sum(row["status"] == engine.NEAR for row in rows)
             report["coverage"]["carried_forward"] = sum(bool(row.get("refresh_status")) for row in rows)
             report["publication_receipt"] = marker
-            report["market_withdrawal_fee_rate"] = str(withdrawal_rate)
+            report["g2a_withdrawal_fee_rate"] = str(withdrawal_rate)
             report["withdrawal_evidence_policy"] = WITHDRAWAL_EVIDENCE_POLICY
             report["workbook_policy"] = WORKBOOK_POLICY
             losses = dict(db.execute("SELECT sku,row FROM pending_job_losses ORDER BY sku"))

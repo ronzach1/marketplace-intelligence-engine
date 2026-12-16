@@ -1,0 +1,12 @@
+Host marketplace-engine
+    HostName scanner.example.invalid
+    BatchMode yes
+    StrictHostKeyChecking yes
+    HostKeyAlgorithms ssh-ed25519
+    UserKnownHostsFile ./known_hosts
+    GlobalKnownHostsFile none
+    UpdateHostKeys no
+    IdentitiesOnly yes
+    ConnectTimeout 8
+    ServerAliveInterval 5
+    ServerAliveCountMax 2

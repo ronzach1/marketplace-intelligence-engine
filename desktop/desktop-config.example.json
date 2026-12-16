@@ -1,0 +1,5 @@
+{
+  "workbook_id": "example_workbook_identifier",
+  "ssh_target": "scanner-operator@marketplace-engine",
+  "identity_file": "%USERPROFILE%/.ssh/example_scanner_operator"
+}

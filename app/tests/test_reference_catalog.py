@@ -35,7 +35,7 @@ class Feed:
         self.modify = lambda page, body: (body, 200)
 
     def get(self, label, path, params):
-        assert (label, path) == ("Market demand", engine.DEMAND_ROUTE)
+        assert (label, path) == ("G2A demand", engine.DEMAND_ROUTE)
         assert params == dict(daysNumber=30, page=params["page"], itemsPerPage=self.page_size)
         page = params["page"]
         self.pages.append(page)
@@ -180,7 +180,7 @@ class ReferenceCatalogTests(unittest.TestCase):
 
     def test_manual_refresh_reuses_recent_complete_scan_and_can_reproject(self):
         self.save(Feed([item(A, 25), item(B, 19), item(C, 9), item(D, 8), item(E, 7)]), source="complete_scan")
-        fetch = Mock(side_effect=AssertionError("No Market requests expected"))
+        fetch = Mock(side_effect=AssertionError("No G2A requests expected"))
         clock = lambda: BASE + timedelta(days=2)
         before = self.catalog.current()
         same = self.catalog.refresh(15, fetch, clock)
@@ -233,7 +233,7 @@ class ReferenceCatalogTests(unittest.TestCase):
         self.addCleanup(work.db.close)
         with work.db:
             work.db.execute("INSERT INTO candidates VALUES (?,1,'[]')", (A,))
-        feed = Feed([item(A, 31), item(C, 16), item(B, 11), item(D, 9), item(E, 8)])
+        feed = Feed([item(A, 31), item(C, 15), item(B, 10), item(D, 9), item(E, 8)])
         with patch.object(complete_scan.v, "now", return_value=BASE + timedelta(minutes=1)):
             with patch.object(ref.Catalog, "record", side_effect=sqlite3.OperationalError("test unavailable")):
                 with redirect_stderr(StringIO()):
@@ -254,15 +254,34 @@ class ReferenceCatalogTests(unittest.TestCase):
         config.write_text(json.dumps({ref.SETTING: 20}), encoding="utf-8")
         output = StringIO()
         with (patch.object(ref.v, "now", return_value=BASE + timedelta(minutes=1)),
+              patch.object(ref, "read_credential", side_effect=AssertionError("No credential read expected")),
               redirect_stdout(output)):
             self.assertEqual(ref.main(["--state-dir", str(self.state), "refresh", "--config", str(config)]), 0)
         result = json.loads(output.getvalue())
         self.assertEqual((result["minimum"], result["product_count"], result["reused_ranking"]), (20, 1, True))
-        self.assertEqual(ref.configured_minimum({}), 16)
+        self.assertEqual(ref.configured_minimum({}), 15)
         for bad in (True, 0, -1, "15", 15.5):
             with self.assertRaises(ValueError):
                 ref.configured_minimum({ref.SETTING: bad})
 
+    def test_manual_live_transport_ends_on_denial_with_no_reauthorization(self):
+        client = Mock()
+        client.login.return_value = (True, 200)
+        client.access = "test-access"
+        client.expires = BASE + timedelta(minutes=30)
+        client.g2a_request.return_value = (None, 401, BASE)
+        credential = {"G2A_CLIENT_ID": "test-id", "G2A_CLIENT_SECRET": "test-secret"}
+        with (patch.dict("os.environ", {"CREDENTIALS_DIRECTORY": "/fixture"}),
+              patch.object(ref, "read_credential", return_value=credential),
+              patch.object(ref.v, "now", return_value=BASE),
+              patch.object(ref.v, "Client", return_value=client) as construct):
+            result = ref.fetch_ranking(15, .25, 150)
+        self.assertIn("401", result["error"])
+        construct.assert_called_once_with("", ("test-id", "test-secret"), None, interval=.25, attempts=1)
+        client.login.assert_called_once()
+        client.g2a_request.assert_called_once()
+        client.close_g2a.assert_called_once()
+        client.get.assert_not_called()
 
     def test_realistic_rank_scale_and_manual_refresh_process_lock(self):
         sample = self.state / "qualification"

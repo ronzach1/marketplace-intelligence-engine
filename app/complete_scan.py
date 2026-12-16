@@ -4,13 +4,16 @@ import argparse
 import gzip
 import hashlib
 import json
+import os
+import queue
+import subprocess
 import re
 import sqlite3
 import sys
 import threading
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing
+from contextlib import closing, suppress
 from datetime import datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
@@ -20,7 +23,7 @@ import validated as v
 from history import History, apply_transitions, encode, request_timing, run_lock, write_json, write_json_rows
 from redaction import redact, scrub
 from reference_catalog import Catalog, configured_minimum
-from suppliers import CatalogSupplier, bulk_metrics, catalog_entry, catalog_hints, marketplace_title, read_catalog, recent_catalog
+from suppliers import Keybin, bulk_metrics, catalog_entry, catalog_hints, marketplace_title, read_catalog, recent_catalog
 
 
 class Checkpoint:
@@ -46,11 +49,12 @@ class Checkpoint:
             return
         self.options = {key: str(config[key]) for key in ("cost_reserve_eur", "freshness_minutes",
                                                          "request_interval_seconds", "minimum_supplier_rating",
-                                                         "market_withdrawal_fee_rate")}
+                                                         "g2a_withdrawal_fee_rate")}
         self.options["eligibility_policy"] = [e.MIN_SALES, e.MIN_WEEKLY_SALES, str(e.MIN_MARGIN)]
+        self.options["seller_filter"] = hashlib.sha256(encode(sorted(config.get("own_seller_names", ()))).encode()).hexdigest()
         self.options["inputs"] = {
             key: input_digest(config.get(key))
-            for key in ("catalog_seed", "panel_csv", "archive_csv", "promotion_csv")
+            for key in ("catalog_seed", "panel_csv", "archive_csv", "promotion_csv", "keybin_contract")
         }
         self.options["inputs"]["bulk_csvs"] = [input_digest(path) for path in config.get("bulk_csvs", ())]
         if self.get("options") is None:
@@ -114,18 +118,73 @@ def input_digest(path):
         return None
 
 
+class KeybinStream:
+    """Reuse the established PowerShell transport and its connection during long read-only runs."""
+
+    def __init__(self, client):
+        self.client = client
+        self.process = None
+
+    def __call__(self, args):
+        if self.process is None:
+            self.process = subprocess.Popen(
+                [self.client.pwsh, "-NoProfile", "-NonInteractive", "-File", str(v.ROOT / "keybin-read.ps1"), "-Stream"],
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, encoding="utf-8",
+                env={key: value for key, value in os.environ.items() if key.upper() not in v.CREDENTIAL_NAMES},
+            )
+            self.output = queue.Queue()
+            process, output = self.process, self.output
+
+            def capture():
+                try:
+                    for line in process.stdout:
+                        output.put(line)
+                except (OSError, ValueError):
+                    # Text decoding errors can render part of a subprocess response.
+                    pass
+                finally:
+                    output.put(None)
+
+            threading.Thread(target=capture, daemon=True).start()
+        try:
+            self.process.stdin.write(json.dumps({**args, "token": self.client.keybin}) + "\n")
+            self.process.stdin.flush()
+            text = self.output.get(timeout=36)
+            if text is None:
+                raise OSError("Keybin reader ended")
+            return text
+        except (OSError, queue.Empty):
+            self.close()
+            raise OSError("Keybin streaming transport unavailable") from None
+
+    def close(self):
+        process, self.process = self.process, None
+        if process is None:
+            return
+        try:
+            if process.poll() is None:
+                process.kill()
+            process.wait()
+        finally:
+            # Closing a text pipe can flush data after a failed write.
+            for pipe in (process.stdin, process.stdout):
+                with suppress(OSError):
+                    pipe.close()
+
+
 class VendorReads:
-    """Overlap SampleSupplier with Market while keeping each provider's V1 request pacing serial."""
+    """Overlap Keybin with Market while keeping each provider's V1 request pacing serial."""
 
     def __init__(self, client):
         self.client = client
         self.denied = client.denied
+        self.own_sellers = getattr(client, "own_sellers", set())
         self.supplier_lock = threading.Lock()
         self.market_lock = threading.Lock()
 
-    def supplier_product(self, product_id):
+    def keybin_product(self, product_id):
         with self.supplier_lock:
-            return self.client.supplier_product(product_id)
+            return self.client.keybin_product(product_id)
 
     def get(self, label, path, params):
         with self.market_lock:
@@ -156,10 +215,10 @@ def validate_page(body, page):
     total = v.obj(body).get("total")
     if (type(total) is not int or total < 1 or body.get("take") != 50 or body.get("page") != page
             or not isinstance(data, list) or len(data) != min(50, max(0, total - (page - 1) * 50))):
-        raise ValueError(f"SampleSupplier catalog page {page} has inconsistent pagination")
+        raise ValueError(f"Keybin catalog page {page} has inconsistent pagination")
     ids = [v.obj(item).get("id") for item in data]
     if any(not isinstance(i, str) or not i for i in ids) or len(set(ids)) != len(ids):
-        raise ValueError(f"SampleSupplier catalog page {page} contains missing or duplicate product IDs")
+        raise ValueError(f"Keybin catalog page {page} contains missing or duplicate product IDs")
     return data, ids, total
 
 
@@ -177,11 +236,11 @@ def catalog_metrics(config, state):
 
 
 def fetch_catalog_page(client, work, page):
-    body, status, at = client.supplier_page(page)
+    body, status, at = client.keybin_page(page)
     with work.db:
         work.audit(client, "catalog")
     if status != 200:
-        raise ValueError(f"SampleSupplier catalog request paused at page {page} ({status})")
+        raise ValueError(f"Keybin catalog request paused at page {page} ({status})")
     data, ids, total = validate_page(body, page)
     return data, ids, total, at
 
@@ -202,7 +261,7 @@ def rewind_catalog(client, work, suspect):
         work.db.execute("DELETE FROM pages WHERE page>=?", (hi,))
         events = work.get("catalog_rewinds", [])
         work.set("catalog_rewinds", [*events, {"from_page": hi, "at": v.now().isoformat()}])
-    print(f"SampleSupplier page boundary verified through {lo:,}; rebuilding from page {hi:,}.", flush=True)
+    print(f"Keybin page boundary verified through {lo:,}; rebuilding from page {hi:,}.", flush=True)
     return hi
 
 
@@ -211,7 +270,7 @@ def collect_catalog(client, config, state, work, force=False):
     if work.get("catalog_finished") and target.is_file():
         return read_catalog(target)
     if not force and not work.db.execute("SELECT 1 FROM pages LIMIT 1").fetchone():
-        cached = recent_catalog(state / "catalog.json.gz", config.get("catalog_max_age_hours", 240), v.now())
+        cached = recent_catalog(state / "catalog.json.gz", config.get("catalog_max_age_hours", 720), v.now())
         if cached is not None:
             cached["reused"] = True
             save_catalog(target, cached)
@@ -219,7 +278,7 @@ def collect_catalog(client, config, state, work, force=False):
                 work.set("catalog_finished", cached["observed_at"])
             return cached
     old, metrics = catalog_metrics(config, state)
-    previous = {(row["supplier_id"], row["market_id"]): row for row in old["entries"]}
+    previous = {(row["supplier_id"], row["g2a_id"]): row for row in old["entries"]}
     last = work.db.execute("SELECT page,ids,total FROM pages ORDER BY page DESC LIMIT 1").fetchone()
     page = 1 if last is None else last[0]
     first = True
@@ -229,7 +288,7 @@ def collect_catalog(client, config, state, work, force=False):
     def recover(suspect):
         nonlocal rewinds
         if rewinds >= 3:
-            raise ValueError("SampleSupplier catalog is shifting repeatedly. Saved boundaries retained for resume.")
+            raise ValueError("Keybin catalog is shifting repeatedly. Saved boundaries retained for resume.")
         rewinds += 1
         return rewind_catalog(client, work, suspect)
 
@@ -255,7 +314,7 @@ def collect_catalog(client, config, state, work, force=False):
         for product in products:
             item = catalog_entry(product, metrics, counts)
             if item:
-                prior = previous.get((item["supplier_id"], item["market_id"]))
+                prior = previous.get((item["supplier_id"], item["g2a_id"]))
                 if prior is None:
                     item["supply_change"] = "new_mapping"
                 elif prior.get("supplier_hint") is None and item["supplier_hint"] is not None:
@@ -273,32 +332,32 @@ def collect_catalog(client, config, state, work, force=False):
             placeholders = ",".join("?" for _ in ids)
             overlap = work.db.execute(f"SELECT MIN(page) FROM catalog_items WHERE id IN ({placeholders})", ids).fetchone()[0]
             if overlap is None or overlap >= page:
-                raise ValueError(f"SampleSupplier catalog checkpoint conflict at page {page}") from None
+                raise ValueError(f"Keybin catalog checkpoint conflict at page {page}") from None
             page = recover(overlap)
             continue
         if page == 1 or page % 50 == 0:
-            print(f"SampleSupplier catalog {page}/{(total + 49) // 50} pages saved ({total:,} reported products)", flush=True)
+            print(f"Keybin catalog {page}/{(total + 49) // 50} pages saved ({total:,} reported products)", flush=True)
         if page * 50 >= total:
             break
         page += 1
     else:
-        raise ValueError("SampleSupplier catalog exceeded the existing page limit")
+        raise ValueError("Keybin catalog exceeded the existing page limit")
     seen = work.db.execute("SELECT COUNT(*) FROM catalog_items").fetchone()[0]
     if seen != total:
-        raise ValueError(f"SampleSupplier catalog lists {total:,} products but the checkpoint has {seen:,} unique IDs")
+        raise ValueError(f"Keybin catalog lists {total:,} products but the checkpoint has {seen:,} unique IDs")
     counts = Counter()
     for (text,) in work.db.execute("SELECT counts FROM pages"):
         counts.update(json.loads(text))
     entries = [json.loads(text) for (text,) in work.db.execute(
         "SELECT entry FROM catalog_items WHERE entry IS NOT NULL ORDER BY page,id")]
-    counts["removed_mappings"] = len(previous.keys() - {(row["supplier_id"], row["market_id"]) for row in entries})
-    data = {"source": "Live SampleSupplier catalog + saved Market bulk hints", "observed_at": at.isoformat(),
+    counts["removed_mappings"] = len(previous.keys() - {(row["supplier_id"], row["g2a_id"]) for row in entries})
+    data = {"source": "Live Keybin catalog + saved Market bulk hints", "observed_at": at.isoformat(),
             "coverage": dict(counts), "pagination_rewinds": work.get("catalog_rewinds", []), "entries": entries}
     for path in (target, state / "catalog.json.gz"):
         save_catalog(path, data)
     with work.db:
         work.set("catalog_finished", at.isoformat())
-    print(f"SampleSupplier catalog complete: {seen:,} unique supplier products, {len(data['entries']):,} mapped Steam entries", flush=True)
+    print(f"Keybin catalog complete: {seen:,} unique supplier products, {len(data['entries']):,} mapped Steam entries", flush=True)
     return data
 
 
@@ -366,7 +425,7 @@ def prepare_ranked_demand(work, client, pending, config):
 
 
 def scan_phase(work, client, config, terms, previous, queue, phase, total, done=0, workers=1, ranked=None):
-    supplier = CatalogSupplier(client)
+    supplier = Keybin(client)
     freshness = timedelta(minutes=config["freshness_minutes"])
     tracked = {sku for sku, state in previous.items() if state["state"] in e.TRACKED}
     at = v.now()
@@ -402,20 +461,20 @@ def scan_phase(work, client, config, terms, previous, queue, phase, total, done=
                 raise ValueError("Discovery paused while verifying weekly demand")
 
     def evaluate(sku, entries, demand):
-        market_name = demand["names"].get(30)
+        g2a_name = demand["names"].get(30)
         if phase == "discovery" and sku in tracked:
-            row = {"sku": sku, "name": market_name or sku, "candidates": entries, "demand": demand,
+            row = {"sku": sku, "name": g2a_name or sku, "candidates": entries, "demand": demand,
                    "status": "Deferred to final recheck", "reason": "Previously tracked opportunity",
                    "supplier_checks": [], "listings": []}
-        elif phase == "discovery" and market_name and not marketplace_title(market_name, entries, sku):
-            row = {"sku": sku, "name": market_name, "candidates": entries, "demand": demand,
+        elif phase == "discovery" and g2a_name and not marketplace_title(g2a_name, entries, sku):
+            row = {"sku": sku, "name": g2a_name, "candidates": entries, "demand": demand,
                    "status": "Outside PC Steam scope", "reason": "Live Market title falls outside the established Steam key scope",
                    "supplier_checks": [], "listings": []}
         else:
             row = e.evaluate(client, {supplier.name: supplier}, sku, entries, demand, terms.get(sku),
                              config["cost_reserve_eur"], freshness, tracked=sku in tracked or phase == "recheck",
                              minimum_supplier_rating=config["minimum_supplier_rating"],
-                             withdrawal_rate=config["market_withdrawal_fee_rate"])
+                             withdrawal_rate=config["g2a_withdrawal_fee_rate"])
         return {**row, "checked_at": v.now(), "observed_status": row["status"]}
 
     with ThreadPoolExecutor(max_workers=workers) as pool:
@@ -455,7 +514,7 @@ def complete(opts, config, terms, state, history, job=None):
     import scanner
 
     work = Checkpoint(state / "complete-scan", config)
-    client = None
+    client = transport = None
     try:
         seal = work.get("marketplace_finished")
         if seal:
@@ -474,13 +533,15 @@ def complete(opts, config, terms, state, history, job=None):
             client = job.client(config["request_interval_seconds"])
             job.update(stage="structural_catalog")
         else:
-            client = scanner.get_client(config["request_interval_seconds"])
+            client = scanner.scan_client(config, opts)
+        if isinstance(client, v.Client):
+            transport = KeybinStream(client)
+            client.keybin_transport = transport
         catalog = collect_catalog(client, config, state, work, force=opts.refresh_catalog)
         if job:
             job.update(stage="marketplace_preflight")
-        probe = next(row for row in v.csvread(config.get("panel_csv", scanner.PANEL))
-                     if row["product_id"] == scanner.DEFAULT_PROBE)
-        preflight = e.preflight(client, CatalogSupplier(client), probe)
+        probe = scanner.probe_product(config, live=opts.live)
+        preflight = e.preflight(client, Keybin(client), probe)
         with work.db:
             work.audit(client, "preflight")
             work.set("preflight", preflight)
@@ -542,11 +603,13 @@ def complete(opts, config, terms, state, history, job=None):
             job.scanned(result[0])
         return result
     finally:
+        if transport is not None:
+            transport.close()
         if job and client and client.denied:
             job.update(marketplace_denied=v.has_access_denial(client))
         with work.db:
             if client:
-                client.close_market()
+                client.close_g2a()
                 work.audit(client, "interrupted")
         work.db.close()
 
@@ -580,7 +643,7 @@ def finalize(work, history, seal, *, job=None, record_losses=None):
         # Legacy offline recovery reproduces the saved policy and quote snapshot.
         carried = scanner.carry_prior_opportunities(refreshed, history, finished, None)
     else:
-        rate = v.number(work.get("options", {}).get("market_withdrawal_fee_rate"))
+        rate = v.number(work.get("options", {}).get("g2a_withdrawal_fee_rate"))
         carried = scanner.carry_prior_opportunities(refreshed, history, finished, rating, rate)
 
     def discovery_rows():

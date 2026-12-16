@@ -1,0 +1,4 @@
+# Review account ownership and install using visudo on your own host.
+# Fixed command and unit names match app/deploy/job_trigger.py.
+Cmnd_Alias MARKETPLACE_ENGINE_OPERATOR = /usr/bin/systemctl start marketplace-engine@quick-refresh.service, /usr/bin/systemctl start marketplace-engine@incremental-scan.service, /usr/bin/systemctl start marketplace-engine@promotion-scan.service, /usr/bin/systemctl start marketplace-engine@retry-publication.service
+scanner-operator ALL=(root) NOPASSWD: MARKETPLACE_ENGINE_OPERATOR

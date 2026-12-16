@@ -30,11 +30,11 @@ class RankingFixture:
     def get(self, label, path, params):
         self.pages += 1
         page = self.pages
-        assert label == "Market demand" and path == "/demand/ranking"
+        assert label == "G2A demand" and path == "/v3/sales/bestsellers"
         assert params == dict(daysNumber=30, page=page, itemsPerPage=100)
         rows = []
         for index in range((page - 1) * 100, page * 100):
-            sales = 18 if index < 10500 else 11 if index < 13699 else 10
+            sales = 17 if index < 10500 else 10 if index < 13699 else 9
             platform = "Xbox" if index % 5 == 0 else "Steam"
             rows.append(dict(productId=93000000000000 + index, soldItemsQuantity=sales,
                              productName=f"Fixture product {index} {platform} Key GLOBAL"))
@@ -62,7 +62,7 @@ def exercise(state):
         assert feed.pages == 137
         command = [sys.executable, "-B", str(APP / "reference_catalog.py"), "--state-dir", str(state),
                    "refresh", "--config", str(config_path)]
-        busy = subprocess.run(command + ["--force-fixture"], capture_output=True, text=True, timeout=10)
+        busy = subprocess.run(command + ["--live", "--force-live"], capture_output=True, text=True, timeout=10)
         assert busy.returncode == 2 and "already running" in busy.stderr, busy.stderr
     output = StringIO()
     with redirect_stdout(output):

@@ -1,0 +1,7 @@
+{
+  "state": "/var/lib/marketplace-engine",
+  "receipts": "/var/log/marketplace-engine-receipts",
+  "scanner_config": "/etc/marketplace-engine/scanner.json",
+  "live": false,
+  "publish": false
+}

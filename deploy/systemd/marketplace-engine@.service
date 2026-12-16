@@ -1,0 +1,38 @@
+[Unit]
+Description=Marketplace Intelligence Engine (%i)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=exec
+User=marketplace-engine
+Group=marketplace-engine
+WorkingDirectory=/opt/marketplace-engine/app
+Environment=PATH=/opt/marketplace-engine/venv/bin:/usr/local/bin:/usr/bin:/bin
+Environment=POWERSHELL_TELEMETRY_OPTOUT=1
+Environment=POWERSHELL_UPDATECHECK=Off
+Environment=DOTNET_CLI_TELEMETRY_OPTOUT=1
+UnsetEnvironment=HTTP_PROXY HTTPS_PROXY ALL_PROXY http_proxy https_proxy all_proxy
+UMask=0077
+StateDirectory=marketplace-engine
+StateDirectoryMode=0700
+LogsDirectory=marketplace-engine-receipts
+LogsDirectoryMode=0750
+ExecStart=/opt/marketplace-engine/venv/bin/python -B /opt/marketplace-engine/app/job_runner.py %i /etc/marketplace-engine/profile.json
+LoadCredentialEncrypted=marketplace.json:/etc/marketplace-engine/credentials/marketplace.cred
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+LimitCORE=0
+MemoryAccounting=yes
+Restart=no
+SuccessExitStatus=1 75
+KillSignal=SIGINT
+TimeoutStopSec=30s

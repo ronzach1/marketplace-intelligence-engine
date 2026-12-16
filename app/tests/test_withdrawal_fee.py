@@ -33,7 +33,7 @@ class WithdrawalFeeTests(unittest.TestCase):
         self.assertEqual(current["profitable_stock"], 0)
         self.assertEqual(new["other_income_eur"], old["other_income_eur"])
         self.assertEqual(new["simulator_fee_match"], "Standard fee")
-        self.assertEqual(new["current_proceeds_eur"], old["current_proceeds_eur"] * (1 - v.DEFAULT_WITHDRAWAL_RATE))
+        self.assertEqual(new["current_proceeds_eur"], old["current_proceeds_eur"] * D(".99"))
         self.assertEqual(new["effective_fee_eur"], new["tested_base_eur"] - new["current_proceeds_eur"])
 
     def test_legacy_evidence_rebuilds_without_changing_stored_quote_or_double_deducting(self):
@@ -50,9 +50,9 @@ class WithdrawalFeeTests(unittest.TestCase):
                 tier = display["selection"][1]
                 self.assertEqual(display["checked_at"], old["checked_at"])
                 self.assertFalse(display["actionable"])
-                self.assertEqual(tier["current_proceeds_eur"], D("12.19644"))
-                self.assertFalse(engine.reprice_evidence(display, v.DEFAULT_WITHDRAWAL_RATE))
-                self.assertEqual(tier["current_proceeds_eur"], D("12.19644"))
+                self.assertEqual(tier["current_proceeds_eur"], D("12.2562"))
+                self.assertFalse(engine.reprice_evidence(display, D(".01")))
+                self.assertEqual(tier["current_proceeds_eur"], D("12.2562"))
                 self.assertEqual(history.db.execute("SELECT evidence FROM evaluations").fetchone()[0], original)
             finally:
                 history.close()
@@ -64,7 +64,7 @@ class WithdrawalFeeTests(unittest.TestCase):
         old.pop("withdrawal_fee_rate")
         self.assertEqual([t["tested_base_eur"] for t in old["simulations"]], [D("15.00"), D("14.18")])
         repriced = deepcopy(old)
-        engine.reprice_evidence(repriced, v.DEFAULT_WITHDRAWAL_RATE)
+        engine.reprice_evidence(repriced, D(".01"))
         tier = repriced["listings"][0]["tiers"][0]
         self.assertEqual(tier["status"], v.CONFIRMED_NEGATIVE)
         self.assertEqual(tier["tested_base_eur"], D("14.18"))
@@ -78,7 +78,7 @@ class WithdrawalFeeTests(unittest.TestCase):
         history.last_verified_opportunities.return_value = [old]
         carried, = scanner.carry_prior_opportunities([refresh], history, v.now())
         self.assertEqual(carried["checked_at"], old["checked_at"])
-        self.assertEqual(carried["selection"][1]["current_proceeds_eur"], D("12.19644"))
+        self.assertEqual(carried["selection"][1]["current_proceeds_eur"], D("12.2562"))
         self.assertFalse(carried["actionable"])
 
     def test_repricing_retains_promotion_validation_and_comparison(self):
@@ -86,19 +86,19 @@ class WithdrawalFeeTests(unittest.TestCase):
         api.retail = [offer("rival", "Rival", "15.00", "15.30")]
         api.promo = True
         at = v.now()
-        term = {"cap_eur": "14.25", "promo_rate": "0.025", "promo_fixed_eur": "0.55",
+        term = {"cap_eur": "14.29", "promo_rate": "0.04", "promo_fixed_eur": "0.40",
                 "starts_cet": (at - timedelta(days=1)).isoformat(), "ends_cet": (at + timedelta(days=1)).isoformat()}
         old = evaluate(api, term, tracked=True, withdrawal_rate=D(0))
         self.assertEqual(old["status"], "PROMO ENHANCED")
         prior = old["selection"][1]
         standard_proceeds = prior["best_standard_profit_eur"] + prior["cost"] + old["reserve"]
-        engine.reprice_evidence(old, v.DEFAULT_WITHDRAWAL_RATE)
+        engine.reprice_evidence(old, D(".01"))
         chosen = old["listings"][0]["tiers"][0]
-        self.assertEqual(chosen["current_proceeds_eur"], chosen["marketplace_proceeds_eur"] * (1 - v.DEFAULT_WITHDRAWAL_RATE))
+        self.assertEqual(chosen["current_proceeds_eur"], chosen["marketplace_proceeds_eur"] * D(".99"))
         self.assertEqual(chosen["best_standard_tested_base_eur"], D("15.00"))
-        self.assertEqual(chosen["best_standard_profit_eur"], standard_proceeds * (1 - v.DEFAULT_WITHDRAWAL_RATE) - chosen["cost"] - old["reserve"])
+        self.assertEqual(chosen["best_standard_profit_eur"], standard_proceeds * D(".99") - chosen["cost"] - old["reserve"])
 
-        api.retail = [offer("rival", "Rival", "14.25", "14.49")]
+        api.retail = [offer("rival", "Rival", "14.29", "14.49")]
         api.promo = False
         api.cost = "13.02"
         old = evaluate(api, term, tracked=True, withdrawal_rate=D(0))
@@ -108,7 +108,7 @@ class WithdrawalFeeTests(unittest.TestCase):
         self.assertEqual(old["listings"][0]["tiers"][0], tier)
 
     def test_older_snapshot_is_replaced_and_legacy_loss_delivers_once(self):
-        for old_rate, already_written in ((None, False), (None, True), ("0.012", False)):
+        for old_rate, already_written in ((None, False), (None, True), ("0.01", False)):
             with self.subTest(old_rate=old_rate, already_written=already_written), tempfile.TemporaryDirectory() as temp:
                 state = Path(temp)
                 history = History(state)
@@ -121,21 +121,21 @@ class WithdrawalFeeTests(unittest.TestCase):
                     history.save(info, [old], [],
                                  before_commit=lambda db: publication.enqueue(db, info, marker))
                     costly = ApiFixture()
-                    costly.cost = "14.20"
+                    costly.cost = "13.00"
                     loss = evaluate(costly, tracked=True, withdrawal_rate=D(0))
                     loss.pop("withdrawal_fee_rate")
                     loss["sku"] = "93010000002002"
                     self.assertEqual(loss["status"], v.CONFIRMED_NEGATIVE)
                     self.assertEqual(publication.loss_for_publication(
-                        json.dumps(loss, default=tag_value), v.DEFAULT_WITHDRAWAL_RATE, restore_value)["checked_at"], loss["checked_at"])
+                        json.dumps(loss, default=tag_value), D(".01"), restore_value)["checked_at"], loss["checked_at"])
                     with history.db:
                         record_losses(history.db, [], [loss])
                         published_losses = dict(history.db.execute("SELECT sku,row FROM pending_job_losses"))
-                        snapshot = {**info, "market_withdrawal_fee_rate": old_rate}
+                        snapshot = {**info, "g2a_withdrawal_fee_rate": old_rate}
                         history.db.execute("UPDATE publication_work SET payload=?", (json.dumps(
                             [snapshot, [], published_losses if already_written else {}]),))
                     job = Job("retry-publication", profile(state))
-
+                    job.authorize()
                     job.write_receipt = Mock()
                     workbook = Workbook()
                     workbook.marker = marker if already_written else None
@@ -144,7 +144,7 @@ class WithdrawalFeeTests(unittest.TestCase):
                         self.assertTrue(publication.publish_pending(job, history, D("4.00")))
                     self.assertEqual(workbook.writes, 1)
                     self.assertNotEqual(workbook.marker, marker)
-                    self.assertEqual(workbook.rows[0][5]["values"][7]["userEnteredValue"]["numberValue"], 12.19644)
+                    self.assertEqual(workbook.rows[0][5]["values"][7]["userEnteredValue"]["numberValue"], 12.2562)
                     action_rows = workbook.rows[0][6:]
                     self.assertEqual(len(action_rows), int(not already_written))
                     if action_rows:

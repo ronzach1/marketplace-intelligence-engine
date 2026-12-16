@@ -53,13 +53,13 @@ class DemoClient:
         self.respond("Synthetic market session", {})
         return True, 200
 
-    def close_market(self):
+    def close_g2a(self):
         pass
 
     def item(self, sku):
         product = inventory(ANCHOR)
         product_id = SUPPLY_IDS[sku]
-        product.update(id=product_id, name=title(sku), marketplaceMappings={"market": sku})
+        product.update(id=product_id, name=title(sku), marketplaceProductIds={"g2a": sku})
         listing = product["listings"][0]
         listing.update(id=f"offer-{product_id}", activeStock=20)
         price = listing["price"]
@@ -78,7 +78,7 @@ class DemoClient:
                 price["price"] = "9.45"
         return product
 
-    def supplier_page(self, page):
+    def keybin_page(self, page):
         products = [self.item(sku) for sku in PRODUCTS]
         products.extend({"id": f"PAD{index:03d}", "name": f"Fixture gift {index}", "type": "gift"}
                         for index in range(46))
@@ -86,7 +86,7 @@ class DemoClient:
         return self.respond("Supplier catalog", {"total": len(products), "take": 50,
                                                   "page": page, "data": products[start:start + 50]})
 
-    def supplier_product(self, product_id):
+    def keybin_product(self, product_id):
         sku = SKU_BY_SUPPLY[product_id]
         if self.round_number and sku == STALE:
             return self.respond("Supplier inventory", None, 503)
@@ -117,9 +117,9 @@ class DemoClient:
                       "final": [{"countryCode": v.MARKET, "currencyCode": "EUR", "value": "15.90"}]}
             row = {"id": "fixture-retail", "seller": {"name": "Fixture retail"}, "price": {"retail": retail}}
             return self.respond(label, {"data": [row], "meta": {"totalResults": 1}})
-        if route == "/pricing/simulations":
+        if route == "/v3/pricing/simulations":
             base = v.D(params["price"])
             terms = engine.STANDARD
             net = v.modeled_proceeds(base, terms["standard_rate"], terms["standard_fixed_eur"])
-            return self.respond(label, {"income": {"OTHER": str(net)}, "buyerPrice": {"OTHER": str(base + v.D(".20"))}})
+            return self.respond(label, {"income": {"OTHER": str(net)}, "finalePrice": {"OTHER": str(base + v.D(".20"))}})
         raise ValueError(f"Unrecognized synthetic route {route}")

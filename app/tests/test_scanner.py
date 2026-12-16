@@ -15,18 +15,22 @@ import complete_scan
 import scanner
 import replay_coverage
 import sheets
+import sheets_auth
 import validated as v
+import vendor_preflight
 from history import History, apply_transitions, request_timing, restore_opportunity
-from suppliers import CatalogSupplier, build_catalog, read_catalog, recent_catalog, title
+from suppliers import Keybin, build_catalog, read_catalog, recent_catalog, title
 
 D = v.D
 SKU = "93010000002001"
 PRODUCT = "DEMO0201"
 NAME = "Lantern Harbor (PC) - Steam Key - GLOBAL"
-CANDIDATE = {"supplier": "SampleSupplier", "supplier_id": PRODUCT, "market_id": SKU, "market_name": NAME,
+CANDIDATE = {"supplier": "Keybin", "supplier_id": PRODUCT, "g2a_id": SKU, "g2a_name": NAME,
              "supplier_name": "Lantern Harbor Steam Key GLOBAL", "archived_30d": 50,
              "bulk_base": "1.00", "supplier_hint": "50.00"}
 RESERVE = D("0.15")
+TEST_KEYBIN = {"token_header": "Fixture-Token", "product": {"path": "/fixture/product/{id}", "query": ""},
+               "catalog": {"path": "/fixture/catalog", "query": "page={page}"}}
 
 
 def listing(offer_id, price, stock, discount=None, discount2=None, minimum=1, rating="4.9"):
@@ -45,10 +49,11 @@ def offer(offer_id, seller, base, final):
 
 
 class ApiFixture:
-    def close_market(self):
+    def close_g2a(self):
         pass
 
     def __init__(self):
+        self.own_sellers = {"fixture internal seller"}
         self.calls = []
         self.denied = {}
         self.cost = "10.00"
@@ -59,7 +64,7 @@ class ApiFixture:
         self.supplier_status = 200
         self.demand_errors = set()
         self.preorder = False
-        self.supplier_name = CANDIDATE["supplier_name"]
+        self.keybin_name = CANDIDATE["supplier_name"]
         self.retail = [offer("self", " Fixture Internal Seller ", "1", "1"),
                        offer("lowest-base", "US Seller A", "13.50", "16.00"),
                        offer("lowest-final", "US Seller B", "15.00", "14.39")]
@@ -74,12 +79,12 @@ class ApiFixture:
         return calls
 
     def login(self):
-        self.reply("fixture session", {})
+        self.reply("OAuth", {})
         return True, 200
 
-    def supplier_product(self, product_id):
-        return self.reply("SampleSupplier individual", {
-            "id": product_id, "name": self.supplier_name, "marketplaceMappings": {"market": SKU},
+    def keybin_product(self, product_id):
+        return self.reply("Keybin individual", {
+            "id": product_id, "name": self.keybin_name, "marketplaceProductIds": {"g2a": SKU},
             "type": "key", "platform": {"code": "STEAM"}, "isReleased": not self.preorder,
             "listings": self.offers if self.offers is not None else [listing("first", self.cost, 15)],
         }, self.supplier_status)
@@ -88,7 +93,7 @@ class ApiFixture:
         if path.endswith("/offers"):
             assert params["countryCode"] == "US" and params["visibility"] == "retail"
             return self.reply(label, {"meta": {"totalResults": len(self.retail)}, "data": self.retail})
-        if path == e.DEMAND_ROUTE:
+        if path.endswith("/bestsellers"):
             window = params["daysNumber"]
             rows = []
             if window in self.sales:
@@ -97,16 +102,16 @@ class ApiFixture:
                                                 "itemsPerPage": params["itemsPerPage"]}, "data": rows},
                               503 if window in self.demand_errors else 200)
         base = D(params["price"])
-        rate = D("0.025") if self.promo and base <= D("14.25") else D(e.STANDARD["standard_rate"])
-        income = v.money(base * (1 - rate) - D(e.STANDARD["standard_fixed_eur"]))
+        rate = D("0.04") if self.promo and base <= D("14.29") else D("0.099")
+        income = v.money(base * (1 - rate) - D("0.40"))
         return self.reply(label, {"income": {"OTHER": str(income)},
-                                  "buyerPrice": {"OTHER": str(base + self.other_increment)}}, self.sim_status)
+                                  "finalePrice": {"OTHER": str(base + self.other_increment)}}, self.sim_status)
 
 
 def evaluate(api, term=None, tracked=False, minimum_rating=D("4.00"), withdrawal_rate=v.DEFAULT_WITHDRAWAL_RATE):
     demand = e.demand_batch(api, [SKU])[SKU]
-    supplier = CatalogSupplier(api)
-    row = e.evaluate(api, {"SampleSupplier": supplier}, SKU, [CANDIDATE], demand, term, RESERVE,
+    keybin = Keybin(api)
+    row = e.evaluate(api, {"Keybin": keybin}, SKU, [CANDIDATE], demand, term, RESERVE,
                      timedelta(minutes=10), tracked, minimum_rating, withdrawal_rate)
     row.update(checked_at=v.now(), presented_at=v.now())
     return row
@@ -134,19 +139,19 @@ class ScannerTests(unittest.TestCase):
         demand = e.demand_batch(api, [SKU], windows=(30, 7))[SKU]
         demand["names"][7] = "Lantern Harbor - Steam - Key GLOBAL"
         demand["names"][30] = "Lantern Harbor - Steam - Key GLOBAL"
-        args = (api, {"SampleSupplier": CatalogSupplier(api)}, SKU, [CANDIDATE], demand, None, RESERVE, timedelta(minutes=10))
+        args = (api, {"Keybin": Keybin(api)}, SKU, [CANDIDATE], demand, None, RESERVE, timedelta(minutes=10))
         self.assertIn(e.evaluate(*args)["status"], v.POSITIVE)
-        api.supplier_name = "Lantern Harbor Deluxe Steam Key GLOBAL"
+        api.keybin_name = "Lantern Harbor Deluxe Steam Key GLOBAL"
         self.assertEqual(e.evaluate(*args)["status"], "Mapping failure")
-        raw, _, at = api.supplier_product(PRODUCT)
-        wrong = {**raw, "marketplaceMappings": {"market": "93010000002002"}}
-        with patch.object(api, "supplier_product", return_value=(wrong, 200, at)):
-            self.assertEqual(e.evaluate(*args)["reason"], "Live SampleSupplier mapping differs or is missing")
+        raw, _, at = api.keybin_product(PRODUCT)
+        wrong = {**raw, "marketplaceProductIds": {"g2a": "93010000002002"}}
+        with patch.object(api, "keybin_product", return_value=(wrong, 200, at)):
+            self.assertEqual(e.evaluate(*args)["reason"], "Live Keybin mapping differs or is missing")
 
     def test_ranked_demand_reads_cutoff_ties_and_deduplicates_exact_rows(self):
         ids = [f"9301000000200{i}" for i in range(1, 7)]
         records = [{"productId": sku, "productName": NAME, "soldItemsQuantity": sales}
-                   for sku, sales in zip(ids, (31, 11, 11, 11, 10, 2))]
+                   for sku, sales in zip(ids, (31, 10, 10, 10, 9, 2))]
         pages = (records[:3], [records[2], records[3], records[4]], [records[5]])
         calls = []
         api = ApiFixture()
@@ -161,7 +166,7 @@ class ScannerTests(unittest.TestCase):
         with patch.object(e, "DEMAND_PAGE_SIZE", 3), patch.object(api, "get", side_effect=lookup):
             snapshot = e.ranked_demand(api, set(ids))
         self.assertEqual((calls, snapshot["duplicates"]), ([1, 2], 1))
-        self.assertEqual([snapshot["rows"][sku][0] for sku in ids[:5]], [31, 11, 11, 11, 10])
+        self.assertEqual([snapshot["rows"][sku][0] for sku in ids[:5]], [31, 10, 10, 10, 9])
         omitted = e.discovery_demand(api, [ids[5]], snapshot)[ids[5]]
         self.assertEqual(e.demand_state(omitted), "absent_from_ranked")
         self.assertNotIn(30, omitted["counts"])
@@ -213,7 +218,7 @@ class ScannerTests(unittest.TestCase):
         api.cost = "15.00"
         row = evaluate(api)
         self.assertEqual(row["status"], v.CONFIRMED_NEGATIVE)
-        self.assertEqual(row["nonpositive_bound"]["maximum_proceeds_eur"], D("13.99276"))
+        self.assertEqual(row["nonpositive_bound"]["maximum_proceeds_eur"], D("13.7388"))
         self.assertIn("Retail US", [call["request"] for call in api.calls])
         self.assertNotIn("Seller simulation", [call["request"] for call in api.calls])
         api.calls.clear()
@@ -228,9 +233,9 @@ class ScannerTests(unittest.TestCase):
 
     def test_proceeds_bound_includes_promotion_caps_and_requires_terms(self):
         retail = {"market_cheapest_base_eur": D("15.009")}
-        term = {"cap_eur": "14.25", "promo_rate": "0.025", "promo_fixed_eur": "0.15"}
-        self.assertEqual(e.proceeds_bound(retail, term), D("13.49268"))
-        self.assertIsNone(e.proceeds_bound(retail, {"cap_eur": "14.25"}))
+        term = {"cap_eur": "14.29", "promo_rate": "0.04", "promo_fixed_eur": "0.15"}
+        self.assertEqual(e.proceeds_bound(retail, term), D("13.4343"))
+        self.assertIsNone(e.proceeds_bound(retail, {"cap_eur": "14.29"}))
         self.assertIsNone(e.proceeds_bound({}, None))
 
     def test_presentation_preserves_historical_economics_but_gates_actions(self):
@@ -250,7 +255,7 @@ class ScannerTests(unittest.TestCase):
     def test_reconciled_catalog_cache_reuses_only_current_snapshots(self):
         config = scanner.read_config(scanner.ROOT / "config.example.json")
         at = v.now()
-        catalog = {"source": "Live SampleSupplier catalog fixture", "observed_at": at.isoformat(),
+        catalog = {"source": "Live Keybin catalog fixture", "observed_at": at.isoformat(),
                    "coverage": {"supplier_products": 1}, "entries": [CANDIDATE]}
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory)
@@ -265,7 +270,7 @@ class ScannerTests(unittest.TestCase):
             checkpoint.db.close()
 
     def test_targeted_plan_validates_manifest_without_config_credentials_or_state(self):
-        entry = {"sku": SKU, "archived_market_name": NAME, "archived_30d_sales": 27, "candidates": [CANDIDATE]}
+        entry = {"sku": SKU, "archived_g2a_name": NAME, "archived_30d_sales": 27, "candidates": [CANDIDATE]}
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory)
             manifest = path / "targets.json"
@@ -284,12 +289,12 @@ class ScannerTests(unittest.TestCase):
 
     def test_full_entry_point_reuses_catalog_and_defers_display_demand(self):
         api = ApiFixture()
-        catalog = {"source": "Live SampleSupplier catalog fixture", "observed_at": v.now().isoformat(),
+        catalog = {"source": "Live Keybin catalog fixture", "observed_at": v.now().isoformat(),
                    "coverage": {"supplier_products": 1}, "entries": [CANDIDATE]}
         with tempfile.TemporaryDirectory() as directory:
             state = Path(directory)
             complete_scan.save_catalog(state / "catalog.json.gz", catalog)
-            with patch.object(scanner, "get_client", return_value=api), \
+            with patch.object(scanner, "get_client", return_value=api), patch.object(scanner, "get_powershell"), \
                     patch.object(api, "get", wraps=api.get) as lookup, redirect_stdout(io.StringIO()):
                 result = scanner.main(["full-scan", "--all", "--state-dir", str(state), "--local-only"])
             self.assertEqual(result, 0)
@@ -307,7 +312,7 @@ class ScannerTests(unittest.TestCase):
 
     def test_targeted_entry_point_runs_only_manifest_and_keeps_history(self):
         api = ApiFixture()
-        entry = {"sku": SKU, "archived_market_name": NAME, "archived_30d_sales": 27, "candidates": [CANDIDATE]}
+        entry = {"sku": SKU, "archived_g2a_name": NAME, "archived_30d_sales": 27, "candidates": [CANDIDATE]}
         with tempfile.TemporaryDirectory() as directory:
             state = Path(directory)
             manifest = state / "targets.json"
@@ -317,21 +322,96 @@ class ScannerTests(unittest.TestCase):
             history.save({"id": "prior", "mode": "full-scan", "status": "COMPLETE",
                           "started_at": stamp, "finished_at": stamp}, [], [])
             history.close()
-            with patch.object(scanner, "get_client", return_value=api), \
-                    patch.object(scanner, "refresh_catalog") as catalog, patch.object(sheets, "SheetsPublisher") as publisher, \
+            with patch.object(scanner, "get_client", return_value=api), patch.object(scanner, "get_powershell"), \
+                    patch.object(scanner, "refresh_catalog") as catalog, patch.object(scanner, "SheetsPublisher") as sheets, \
                     patch.object(api, "get", wraps=api.get) as lookup, redirect_stdout(io.StringIO()):
                 result = scanner.main(["targeted-scan", "--targets", str(manifest), "--state-dir", str(state)])
             self.assertEqual(result, 0)
             slices = [call.args[2]["productIds[]"] for call in lookup.call_args_list if call.args[1] == e.DEMAND_ROUTE]
             self.assertEqual(slices, [[SKU], [SKU], [SKU]])
             catalog.assert_not_called()
-            publisher.assert_not_called()
+            sheets.assert_not_called()
             history = History(state)
             self.assertEqual([mode for (mode,) in history.db.execute("SELECT mode FROM runs ORDER BY started_at")],
                              ["full-scan", "targeted-scan"])
             self.assertEqual(list(history.db.execute("SELECT sku FROM evaluations")), [(SKU,)])
             history.close()
 
+    def test_request_audit_measures_attempts_and_retry_wait(self):
+        client = v.Client("dummy-keybin", ("dummy-id", "dummy-secret"), "unused", interval=0, attempts=2, keybin_contract=TEST_KEYBIN)
+        response = json.dumps({"status": 200, "body": '{"id":"fixture"}'})
+        with patch.object(client, "keybin_transport", side_effect=[OSError, response]), \
+                patch.object(v, "retry_delay", return_value=0.001):
+            self.assertEqual(client.keybin_product("fixture")[1], 200)
+        calls = client.take_calls()
+        self.assertEqual([call["attempt"] for call in calls], [1, 2])
+        self.assertEqual(calls[0]["retry_wait_ms"], 0)
+        self.assertGreater(calls[1]["retry_wait_ms"], 0)
+        self.assertTrue(all(call["started_at_utc"] <= call["checked_at_utc"] and call["duration_ms"] >= 0
+                            and call["pacing_ms"] >= 0 for call in calls))
+        self.assertEqual(request_timing(calls)["Keybin product"]["measured_requests"], 2)
+
+    @unittest.skipUnless(os.name == "nt", "Windows PowerShell loader")
+    def test_direct_console_write_is_captured_in_the_parent_with_dummy_credentials(self):
+        data = {"G2A_CLIENT_ID": "dummy-console-client-id", "G2A_CLIENT_SECRET": "dummy-console-client-secret",
+                "KEYBIN_API_TOKEN": "dummy-console-keybin-token"}
+        with tempfile.TemporaryDirectory() as directory:
+            loader = Path(directory) / "dummy-loader.ps1"
+            loader.write_text(f"[Console]::Out.WriteLine('{json.dumps(data)}')\n", encoding="utf-8")
+            with redirect_stdout(io.StringIO()) as out, redirect_stderr(io.StringIO()) as err:
+                keybin, seller = scanner.load_windows_credentials(scanner.get_powershell(), loader)
+            self.assertEqual((keybin, *seller), (data["KEYBIN_API_TOKEN"], data["G2A_CLIENT_ID"], data["G2A_CLIENT_SECRET"]))
+            self.assertEqual(out.getvalue() + err.getvalue(), "")
+
+    def test_dummy_secrets_are_redacted_in_errors_and_audit_files(self):
+        from urllib.parse import quote
+
+        keybin = "dummy-Keybin#token"
+        seller_id = "dummy-G2A-client-id"
+        seller_secret = "dummy-G2A+client-secret"
+        access = "dummy-G2A-bearer-token"
+        message = " / ".join((keybin, seller_id, seller_secret, quote(seller_secret, safe=""), access))
+        with patch("redaction._spellings", set()), tempfile.TemporaryDirectory() as directory:
+            client = v.Client(keybin, (seller_id, seller_secret), "unused", attempts=1)
+            with patch.object(client, "g2a_request", return_value=({"access_token": access}, 200, v.now())):
+                self.assertEqual(client.login(), (True, 200))
+            client.record("dummy endpoint", "https://fixture.invalid", message, 403)
+            self.assertEqual(client.calls[0]["params"], " / ".join(["[REDACTED]"] * 5))
+            path = Path(directory)
+            ledger = History(path)
+            report = {"id": "test", "mode": "dummy", "started_at": v.now().isoformat(),
+                      "finished_at": v.now().isoformat(), "status": "FAILED", "message": message}
+            row = {"sku": SKU, "checked_at": v.now(), "status": "Incomplete", "reason": message}
+            ledger.save(report, [row], client.calls)
+            ledger.publication("test", "FAILED", message)
+            ledger.close()
+            scanner.write_json(path / "audit.json", {"nested": [message]})
+            with redirect_stderr(io.StringIO()) as stderr, patch.object(scanner, "read_config", side_effect=ValueError(message)):
+                self.assertEqual(scanner.main(["check"]), 2)
+            saved = (path / "audit.json").read_bytes() + (path / "scanner.sqlite3").read_bytes() + stderr.getvalue().encode()
+            for secret in (keybin, seller_id, seller_secret, quote(seller_secret, safe=""), access):
+                self.assertNotIn(secret.encode(), saved)
+            self.assertIn(b"[REDACTED]", saved)
+
+    def test_minimal_preflight_stops_after_one_keybin_403(self):
+        client = v.Client("dummy-keybin-preflight", ("dummy-preflight-client-id", "dummy-preflight-client-secret"),
+                          "unused", attempts=1, keybin_contract=TEST_KEYBIN)
+        order = []
+
+        def g2a(label, path, *args, **kwargs):
+            order.append(path)
+            body = {"access_token": "dummy-preflight-access"} if path == "/oauth/token" else {"data": []}
+            return body, 200, v.now()
+
+        def keybin(_args):
+            order.append("Keybin")
+            return json.dumps({"status": 403, "body": "dummy-provider-body", "edgeBlock": True})
+
+        with patch.object(client, "g2a_request", side_effect=g2a), patch.object(client, "keybin_transport", side_effect=keybin):
+            result = vendor_preflight.checks(client, {"product_id": SKU, "keybin_product_id": PRODUCT})
+        self.assertEqual(order, ["/oauth/token", f"/v3/products/{SKU}/offers", "Keybin"])
+        self.assertEqual(result["keybin"]["status"], 403)
+        self.assertNotIn("dummy-provider-body", json.dumps(result))
 
     def test_complete_catalog_checkpoints_resume_without_double_counting(self):
         class CatalogFixture:
@@ -340,7 +420,7 @@ class ScannerTests(unittest.TestCase):
                 self.fail = True
                 self.pages = []
 
-            def supplier_page(self, page):
+            def keybin_page(self, page):
                 self.pages.append(page)
                 status = 503 if page == 2 and self.fail else 200
                 self.calls.append({"request": "catalog page", "status": status})
@@ -400,7 +480,7 @@ class ScannerTests(unittest.TestCase):
     def test_complete_defers_tracked_pricing_and_keeps_unresolved_prior_quote(self):
         api = ApiFixture()
         at = v.now()
-        catalog = {"source": "Live SampleSupplier catalog fixture", "observed_at": at.isoformat(),
+        catalog = {"source": "Live Keybin catalog fixture", "observed_at": at.isoformat(),
                    "coverage": {"supplier_products": 1}, "entries": [CANDIDATE]}
         prior = evaluate(ApiFixture())
         prior["new_state"] = "positive"
@@ -411,18 +491,18 @@ class ScannerTests(unittest.TestCase):
                           "started_at": at.isoformat(), "finished_at": at.isoformat()}, [prior], [])
             history.close()
             complete_scan.save_catalog(state / "catalog.json.gz", catalog)
-            product_read = api.supplier_product
-            with patch.object(scanner, "get_client", return_value=api), \
-                    patch.object(api, "supplier_product") as supplier, redirect_stdout(io.StringIO()):
+            product_read = api.keybin_product
+            with patch.object(scanner, "get_client", return_value=api), patch.object(scanner, "get_powershell"), \
+                    patch.object(api, "keybin_product") as keybin, redirect_stdout(io.StringIO()):
                 def response(product_id):
                     data, status, observed = product_read(product_id)
-                    if supplier.call_count > 1:
+                    if keybin.call_count > 1:
                         data.pop("listings")
                     return data, status, observed
 
-                supplier.side_effect = response
+                keybin.side_effect = response
                 result = scanner.main(["full-scan", "--all", "--state-dir", str(state), "--local-only"])
-                self.assertEqual(supplier.call_count, 2)  # Preflight and final verification.
+                self.assertEqual(keybin.call_count, 2)  # Preflight and final verification.
             self.assertEqual(result, 1)
             snapshot = json.loads(next(state.glob("runs/*/action.json")).read_text(encoding="utf-8"))
             self.assertEqual(snapshot["report"]["coverage"]["tracked_pricing_deferred"], 1)
@@ -443,7 +523,7 @@ class ScannerTests(unittest.TestCase):
         at = v.now()
         prior = evaluate(ApiFixture())
         prior["new_state"] = "positive"
-        catalog = {"source": "Live SampleSupplier catalog fixture", "observed_at": at.isoformat(),
+        catalog = {"source": "Live Keybin catalog fixture", "observed_at": at.isoformat(),
                    "coverage": {"supplier_products": 1}, "entries": [CANDIDATE]}
         with tempfile.TemporaryDirectory() as directory:
             state = Path(directory)
@@ -453,7 +533,7 @@ class ScannerTests(unittest.TestCase):
             ledger.close()
             complete_scan.save_catalog(state / "catalog.json.gz", catalog)
             call = ["full-scan", "--all", "--state-dir", str(state), "--local-only"]
-            with patch.object(scanner, "get_client", return_value=ApiFixture()) as client, \
+            with patch.object(scanner, "get_powershell"), patch.object(scanner, "get_client", return_value=ApiFixture()) as client, \
                     redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
                 with patch.object(complete_scan, "finalize", side_effect=ValueError("fixture interruption")):
                     self.assertEqual(scanner.main(call), 2)
@@ -464,18 +544,19 @@ class ScannerTests(unittest.TestCase):
             self.assertEqual(report["coverage"]["final_rechecks"], 1)
             self.assertEqual(report["active_count"], 1)
             calls = json.loads(next(state.glob("runs/*/requests.json")).read_text(encoding="utf-8"))
-            self.assertEqual([x["phase"] for x in calls if x["request"] == "SampleSupplier individual"],
+            self.assertEqual([x["phase"] for x in calls if x["request"] == "Keybin individual"],
                              ["preflight", "recheck"])
 
     def test_complete_resumes_after_ledger_commit_without_replaying_transitions(self):
         at = v.now()
-        catalog = {"source": "Live SampleSupplier catalog fixture", "observed_at": at.isoformat(),
+        catalog = {"source": "Live Keybin catalog fixture", "observed_at": at.isoformat(),
                    "coverage": {"supplier_products": 1}, "entries": [CANDIDATE]}
         with tempfile.TemporaryDirectory() as directory:
             state = Path(directory)
             complete_scan.save_catalog(state / "catalog.json.gz", catalog)
             call = ["full-scan", "--all", "--state-dir", str(state), "--local-only"]
-            with patch.object(scanner, "get_client", return_value=ApiFixture()) as client, \
+            with patch.object(scanner, "get_powershell"), \
+                    patch.object(scanner, "get_client", return_value=ApiFixture()) as client, \
                     redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
                 with patch.object(complete_scan, "archive_checkpoint", side_effect=ValueError("fixture interruption")):
                     self.assertEqual(scanner.main(call), 2)
@@ -492,7 +573,7 @@ class ScannerTests(unittest.TestCase):
                 self.ids = [str(i) for i in range(101)]
                 self.fail = True
 
-            def supplier_page(self, page):
+            def keybin_page(self, page):
                 status = 503 if page == 3 and self.fail else 200
                 self.calls.append({"request": "catalog page", "status": status})
                 offset = (page - 1) * 50
@@ -517,6 +598,44 @@ class ScannerTests(unittest.TestCase):
             self.assertEqual(checkpoint.db.execute("SELECT collected_at FROM pages WHERE page=1").fetchone()[0], original_first)
             checkpoint.db.close()
 
+    def test_dpapi_loader_passes_only_required_values_to_the_api_client(self):
+        payload = {"KEYBIN_API_TOKEN": "fixture-token", "G2A_CLIENT_ID": "fixture-client",
+                   "G2A_CLIENT_SECRET": "fixture-secret", "unrelated": "discard me"}
+        with tempfile.TemporaryDirectory() as directory:
+            local = Path(directory)
+            loader = local / "dummy-loader.ps1"
+            loader.parent.mkdir(parents=True, exist_ok=True)
+            loader.touch()
+            completed = subprocess.CompletedProcess([], 0, json.dumps(payload).encode("utf-8-sig"), b"fixture diagnostic")
+            with patch.dict(os.environ, {"MARKETPLACE_CREDENTIAL_LOADER": str(loader), "KEYBIN_API_TOKEN": "fixture-env-token"}), \
+                    patch.object(scanner, "PLATFORM", "win32"), \
+                    patch.object(scanner.subprocess, "run", return_value=completed) as launch, \
+                    patch.object(scanner.v, "secret") as fallback:
+                client = scanner.get_client(0.25, "pwsh")
+            self.assertEqual((client.keybin, client.seller), ("fixture-token", ("fixture-client", "fixture-secret")))
+            self.assertEqual(launch.call_args.args[0][-2:], ["-File", str(loader)])
+            self.assertTrue(launch.call_args.kwargs["capture_output"])
+            self.assertEqual(launch.call_args.kwargs["stdin"], subprocess.DEVNULL)
+            self.assertNotIn("KEYBIN_API_TOKEN", launch.call_args.kwargs["env"])
+            fallback.assert_not_called()
+
+    def test_invalid_loader_output_is_discarded_and_manual_fallback_remains(self):
+        with tempfile.TemporaryDirectory() as directory:
+            loader = Path(directory) / "approved-loader.ps1"
+            loader.touch()
+            results = [subprocess.CompletedProcess([], 1, b"failed fixture payload", b"fixture stderr"),
+                       subprocess.CompletedProcess([], 0, b"bad fixture payload", b"fixture stderr"),
+                       subprocess.CompletedProcess([], 0, b'{"KEYBIN_API_TOKEN":"fixture-token"}', b"fixture stderr"),
+                       subprocess.TimeoutExpired(["pwsh"], 20, output=b"timed-out fixture payload")]
+            for result in results:
+                with self.subTest(case=type(result).__name__), redirect_stdout(io.StringIO()) as out, \
+                        redirect_stderr(io.StringIO()) as err, \
+                        patch.object(scanner, "PLATFORM", "win32"), \
+                        patch.object(scanner.subprocess, "run", side_effect=[result]), \
+                        patch.object(scanner.v, "secret", side_effect=["fallback-token", "fallback-id", "fallback-secret"]):
+                    client = scanner.get_client(0.25, "pwsh", loader)
+                    self.assertEqual(client.seller, ("fallback-id", "fallback-secret"))
+                    self.assertEqual(out.getvalue() + err.getvalue(), "")
 
     def test_cost_rating_profit_roi_and_distinct_market_prices(self):
         row = evaluate(ApiFixture())
@@ -528,12 +647,12 @@ class ScannerTests(unittest.TestCase):
         self.assertEqual(row["retail"]["market_cheapest_final_eur"], D("14.39"))
         self.assertEqual(tier["tested_base_eur"], D("14.18"))
         self.assertEqual(tier["other_buyer_eur"], D("14.38"))
-        self.assertEqual(tier["current_proceeds_eur"], D("12.19644"))
-        self.assertEqual(tier["cost"], D("10.030"))
+        self.assertEqual(tier["current_proceeds_eur"], D("12.2562"))
+        self.assertEqual(tier["cost"], D("10.025"))
         self.assertEqual(offer_info["rating"], D("4.9"))
-        self.assertEqual(tier["current_profit_eur"], D("2.01644"))
-        self.assertEqual(tier["roi"], D("2.01644") / D("10.030"))
-        self.assertEqual(tier["current_margin_pct"], v.margin(D("2.01644"), D("14.18")))
+        self.assertEqual(tier["current_profit_eur"], D("2.0812"))
+        self.assertEqual(tier["roi"], D("2.0812") / D("10.025"))
+        self.assertEqual(tier["current_margin_pct"], v.margin(D("2.0812"), D("14.18")))
         self.assertIn("tested €14.18", sheets.action_row(row)[sheets.ACTION.index("Commission")]["userEnteredValue"]["stringValue"])
 
     def test_stock_is_counted_once_per_offer_across_profitable_tiers(self):
@@ -548,7 +667,7 @@ class ScannerTests(unittest.TestCase):
         self.assertEqual(row["profitable_stock"], 154)
         self.assertEqual((main["offer_id"], main["rating"], tier["minimum"], tier["maximum"]),
                          ("a", D("4.5"), 100, 150))
-        self.assertEqual(tier["cost"], D("10.4312"))
+        self.assertEqual(tier["cost"], D("10.426"))
         details = list(sheets.details_rows(row))
         self.assertEqual(len(details), 4)
         self.assertIn("10–98", [detail[13]["userEnteredValue"]["stringValue"] for detail in details])
@@ -561,7 +680,7 @@ class ScannerTests(unittest.TestCase):
         row = evaluate(api)
         self.assertEqual(row["selection"][0]["offer_id"], "boundary")
         self.assertEqual(row["profitable_stock"], 4)
-        self.assertEqual(row["selection"][1]["cost"], D("10.030"))
+        self.assertEqual(row["selection"][1]["cost"], D("10.025"))
         self.assertEqual({offer["offer_id"]: offer["eligibility"]
                           for offer in row["supplier_rating_policy"]["excluded_offers"]},
                          {"unrated": "missing_rating", "below": "below_minimum"})
@@ -570,7 +689,7 @@ class ScannerTests(unittest.TestCase):
         api.offers = [listing("below", "2.00", 60, rating="3.999")]
         self.assertEqual(evaluate(api)["status"], "Supplier rating below minimum")
         action_cost = sheets.action_row(row)[3]
-        self.assertEqual(action_cost["userEnteredValue"]["numberValue"], 10.030)
+        self.assertEqual(action_cost["userEnteredValue"]["numberValue"], 10.025)
         self.assertEqual(action_cost["userEnteredFormat"]["numberFormat"]["pattern"], '"€"0.00;-"€"0.00')
         detail_cost = next(sheets.details_rows(row))[7]
         self.assertEqual(detail_cost["userEnteredFormat"]["numberFormat"], action_cost["userEnteredFormat"]["numberFormat"])
@@ -578,20 +697,20 @@ class ScannerTests(unittest.TestCase):
     def test_promotion_expiry_and_cap(self):
         api = ApiFixture()
         api.cost, api.promo, api.other_increment = "13.05", True, D(0)
-        api.retail = [offer("rival", "Rival", "14.25", "14.25")]
+        api.retail = [offer("rival", "Rival", "14.29", "14.29")]
         at = v.now()
         ends = at + timedelta(minutes=2)
-        term = {"cap_eur": "14.25", "promo_rate": "0.025", "promo_fixed_eur": "0.55",
+        term = {"cap_eur": "14.29", "promo_rate": "0.04", "promo_fixed_eur": "0.40",
                 "starts_cet": (at - timedelta(days=1)).isoformat(), "ends_cet": ends.isoformat()}
         self.assertEqual(evaluate(api, term, withdrawal_rate=D("0"))["status"], "PROMO ONLY")
         self.assertEqual(evaluate(api, term)["status"], e.NEAR)
         api.cost = "12.90"
         row = evaluate(api, term)
         self.assertEqual(row["status"], "PROMO ONLY")
-        self.assertEqual(row["selection"][1]["current_profit_eur"], D("0.01118"))
+        self.assertEqual(row["selection"][1]["current_profit_eur"], D("0.104550"))
         self.assertEqual(row["valid_until"], ends)
-        self.assertEqual(v.fee_model(e.STANDARD, term, D("14.30"), D("12.53"), at)[2], "Standard fee")
-        self.assertEqual(v.fee_model(e.STANDARD, term, D("14.25"), D("12.49"), ends)[2], "Standard fee")
+        self.assertEqual(v.fee_model(e.STANDARD, term, D("14.30"), D("12.48"), at)[2], "Standard fee")
+        self.assertEqual(v.fee_model(e.STANDARD, term, D("14.29"), D("12.48"), ends)[2], "Standard fee")
         e.finish_evaluation(row, ends)
         self.assertEqual(row["status"], "Incomplete")
         api.promo = False
@@ -623,9 +742,9 @@ class ScannerTests(unittest.TestCase):
         api.supplier_status = 503
         self.check_preserved(api, previous, "Incomplete")
         api.supplier_status = 200
-        api.supplier_name = "Lantern Harbor Deluxe Steam Key GLOBAL"
+        api.keybin_name = "Lantern Harbor Deluxe Steam Key GLOBAL"
         self.check_preserved(api, previous, "Mapping failure")
-        api.supplier_name = CANDIDATE["supplier_name"]
+        api.keybin_name = CANDIDATE["supplier_name"]
         api.sim_status = 503
         self.check_preserved(api, previous, "Incomplete")
         api.sim_status = 200
@@ -650,7 +769,8 @@ class ScannerTests(unittest.TestCase):
             ledger = History(path)
             parser = scanner.make_parser()
             terms = e.promotion_terms(scanner.ROOT / "data" / "promotion.csv")
-            with patch.object(scanner, "get_client", return_value=api):
+            with patch.object(scanner, "get_client", return_value=api), patch.object(scanner, "get_powershell"), \
+                    patch.object(complete_scan, "KeybinStream") as stream:
                 report, active, lost = scanner.execute(parser.parse_args(["full-scan"]), config, terms, path, ledger)
                 self.assertEqual((report["status"], len(active), len(lost)), ("COMPLETE", 1, 0))
                 self.assertEqual(ledger.previous()[SKU]["state"], "positive")
@@ -674,6 +794,8 @@ class ScannerTests(unittest.TestCase):
                 self.assertEqual((len(active), len(lost)), (1, 0))
                 self.assertEqual(ledger.previous()[SKU]["state"], "positive")
                 self.assertEqual(ledger.db.execute("SELECT COUNT(*) FROM runs").fetchone()[0], 5)
+                self.assertEqual(stream.call_count, 3)
+                self.assertEqual(stream.return_value.close.call_count, 3)
             ledger.close()
 
     def test_retail_pagination_is_complete_before_using_prices(self):
@@ -684,13 +806,39 @@ class ScannerTests(unittest.TestCase):
             return api.reply(label, {"meta": {"totalResults": 3}, "data": first if params["page"] == 1 else second})
 
         with patch.object(api, "get", side_effect=pages):
-            retail = v.retail_read(api, SKU, e.OWN)
+            retail = v.retail_read(api, SKU, api.own_sellers)
         self.assertEqual(retail["retail_status"], "Complete")
         self.assertEqual(retail["market_cheapest_final_eur"], D("14.39"))
         with patch.object(api, "get", side_effect=lambda *args: api.reply("retail", {"meta": {"totalResults": 3}, "data": first})):
-            retail = v.retail_read(api, SKU, e.OWN)
+            retail = v.retail_read(api, SKU, api.own_sellers)
         self.assertNotIn("market_cheapest_final_eur", retail)
 
+    def test_keybin_stream_clears_dead_worker_after_broken_pipe(self):
+        stream = complete_scan.KeybinStream(Mock(keybin="offline-fixture"))
+        worker = Mock()
+        worker.poll.return_value = 1
+        worker.stdin.flush.side_effect = BrokenPipeError
+        worker.stdin.close.side_effect = BrokenPipeError
+        stream.process = worker
+        with self.assertRaisesRegex(OSError, "streaming transport unavailable"):
+            stream({"id": "fixture"})
+        self.assertIsNone(stream.process)
+        worker.wait.assert_called_once()
+        worker.stdout.close.assert_called_once()
+
+    def test_rate_limits_and_token_refresh(self):
+        self.assertEqual(v.retry_delay(429, "21", 0), 21)
+        self.assertIsNone(v.retry_delay(429, "120", 0))
+        self.assertIsNone(v.retry_delay(403, None, 0))
+        client = v.Client("fixture", ("fixture", "fixture"), "fixture")
+        client.access, client.expires = "old", v.now() + timedelta(seconds=30)
+        replies = [(None, 401, v.now()), ({"access_token": "new", "expires_in": 200}, 200, v.now()),
+                   ({"data": []}, 200, v.now())]
+        with patch.object(client, "g2a_request", side_effect=replies) as send:
+            payload, status, _ = client.get("fixture", "/v3/sales/bestsellers", {})
+        self.assertEqual((payload, status), ({"data": []}, 200))
+        self.assertEqual(send.call_args_list[-1].kwargs["headers"], {"Authorization": "Bearer new"})
+        self.assertEqual(client.denied, {})
 
     def test_demand_rejects_unfiltered_response(self):
         api = ApiFixture()
@@ -700,7 +848,7 @@ class ScannerTests(unittest.TestCase):
 
     def test_bulk_price_and_coverage_are_never_hard_filters(self):
         other_id = "93010000002002"
-        other = {**CANDIDATE, "market_id": other_id, "bulk_base": None}
+        other = {**CANDIDATE, "g2a_id": other_id, "bulk_base": None}
         catalog = {"entries": [CANDIDATE, other]}
         first, unchecked, _ = e.grouped_candidates(catalog, {}, "full-scan", {}, {}, {}, 1)
         self.assertEqual(len(unchecked), 1)
@@ -708,7 +856,7 @@ class ScannerTests(unittest.TestCase):
         self.assertEqual(second[0][0], unchecked[0])
 
     def test_incremental_coverage_and_all_scan_reach_the_same_universe(self):
-        entries = [{**CANDIDATE, "market_id": str(93010000002001 + i)} for i in range(13)]
+        entries = [{**CANDIDATE, "g2a_id": str(93010000002001 + i)} for i in range(13)]
         catalog = {"entries": entries}
         all_rows, unchecked, _ = e.grouped_candidates(catalog, {}, "full-scan", {}, {}, {}, None)
         self.assertEqual(unchecked, [])
@@ -719,11 +867,11 @@ class ScannerTests(unittest.TestCase):
         self.assertEqual(set(seen), {sku for sku, _ in all_rows})
 
     def test_catalog_refresh_discovers_mappings_and_restock_without_replacing_on_error(self):
-        live = {"id": PRODUCT, "name": CANDIDATE["supplier_name"], "marketplaceMappings": {"market": SKU},
+        live = {"id": PRODUCT, "name": CANDIDATE["supplier_name"], "marketplaceProductIds": {"g2a": SKU},
                 "type": "key", "platform": {"code": "STEAM"}, "isReleased": True,
                 "listings": [listing("stock", "10", 15)]}
         new_sku = "93010000002002"
-        other = {**live, "id": "DEMO0202", "marketplaceMappings": {"market": new_sku}}
+        other = {**live, "id": "DEMO0202", "marketplaceProductIds": {"g2a": new_sku}}
         at = v.now().isoformat()
         previous = {"entries": [{**CANDIDATE, "supplier_hint": None}]}
         with tempfile.TemporaryDirectory() as directory:
@@ -733,7 +881,7 @@ class ScannerTests(unittest.TestCase):
             self.assertEqual(catalog["coverage"]["new_mapping"], 1)
             self.assertEqual(catalog["coverage"]["restocked"], 1)
             self.assertEqual(catalog["coverage"]["removed_mappings"], 0)
-            self.assertEqual(read_catalog(target)["entries"][0]["supplier_hint"], "10.030")
+            self.assertEqual(read_catalog(target)["entries"][0]["supplier_hint"], "10.0250")
             before = target.read_bytes()
             with self.assertRaisesRegex(ValueError, "pagination"):
                 build_catalog([({**page, "total": 3}, at)], {}, target, "invalid", previous=catalog)
@@ -741,6 +889,12 @@ class ScannerTests(unittest.TestCase):
             reduced = build_catalog([({**page, "total": 1, "data": [live]}, at)], {}, target, "fixture", previous=catalog)
             self.assertEqual(reduced["coverage"]["removed_mappings"], 1)
 
+    @unittest.skipUnless(os.name == "nt", "Windows DPAPI")
+    def test_google_token_cache_uses_windows_dpapi(self):
+        fixture = b"Google OAuth test data, no credentials"
+        protected = sheets_auth.dpapi(fixture, protect=True)
+        self.assertNotIn(fixture, protected)
+        self.assertEqual(sheets_auth.dpapi(protected, protect=False), fixture)
 
     def test_sheet_failure_preserves_last_published_tables_and_expiration(self):
         managed = [{"properties": {"sheetId": index, "title": title}, "developerMetadata": [
@@ -793,7 +947,7 @@ class ScannerTests(unittest.TestCase):
         positive = [r for r in rows if (v.number(r["current_profit_eur"]) or 0) > 0]
         self.assertEqual({r["product_id"] for r in positive}, {"93000000000001", "93000000000002"})
         for row in positive:
-            quote = D(row["supplier_quote_eur"])
+            quote = D(row["keybin_quote_eur"])
             proceeds = D(row["current_proceeds_eur"])
             self.assertEqual(proceeds - quote * (1 + v.BUYER_RATE), D(row["current_profit_eur"]))
         with tempfile.TemporaryDirectory() as directory:
@@ -819,9 +973,9 @@ class ScannerTests(unittest.TestCase):
         row = evaluate(ApiFixture())
         report = {"status": "PARTIAL", "mode": "full-scan", "coverage": {"unchecked": 100},
                   "finished_at": v.now().isoformat(), "message": "Bounded scan.", "promotions": [],
-                  "promotion_source_url": "https://market.example.invalid/terms"}
+                  "promotion_source_url": "https://www.g2a.com/news/features/security/reduced-selling-fees-deals/"}
         session = Session()
-        self.assertIn("reports.example.invalid", sheets.SheetsPublisher("example_spreadsheet_1234", session).publish(report, [row], []))
+        self.assertIn("docs.google.com", sheets.SheetsPublisher("example_spreadsheet_1234", session).publish(report, [row], []))
         requests = session.payload["requests"]
         self.assertTrue(session.endpoint.endswith(":batchUpdate"))
         self.assertEqual(sum("updateCells" in request for request in requests), 2)

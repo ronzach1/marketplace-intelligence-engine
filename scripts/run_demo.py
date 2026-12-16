@@ -34,7 +34,7 @@ def run_scenarios(output):
     config_path = output / "demo-config.json"
     config = read(ROOT / "app" / "config.example.json")
     config.update(freshness_minutes=12, cost_reserve_eur="0.32", discovery_limit=32,
-                  market_withdrawal_fee_rate="0.018", minimum_supplier_rating="3.85")
+                  g2a_withdrawal_fee_rate="0.018", minimum_supplier_rating="3.85")
     write_json(config_path, config)
     scans = []
     for round_number in range(2):

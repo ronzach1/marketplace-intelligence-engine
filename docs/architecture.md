@@ -1,6 +1,6 @@
 # Architecture
 
-The scanner keeps supplier structure, marketplace evidence, trading state, and publication state separate. The public entry point supplies in-memory fixtures at the existing provider boundary.
+The scanner keeps supplier structure, marketplace evidence, trading state, and publication state separate. The demo supplies in-memory fixtures at the same boundary used by the live Keybin and G2A clients.
 
 ```mermaid
 flowchart LR
@@ -23,7 +23,8 @@ flowchart LR
 - `complete_scan.py` checkpoints catalog pages and discovery evaluations in SQLite. It validates page boundaries after interruption and rewinds when they shift. Independent serialized supplier and marketplace reads overlap in a bounded product pool. Discovery and final recheck are distinct phases.
 - `history.py` keeps runs, per-product evaluations, provider call records and tracked transitions. A definitive adverse fresh price can create a loss. An incomplete run can carry a prior quote with its original timestamp and no action eligibility.
 - `reference_catalog.py` maintains immutable ranked observations and a versioned current view. It advances the view only after enough of the ranking is observed. Membership is independent of supplier mappings and trading eligibility.
-- `publication.py` maintains a persisted outbox. The local workbook test doubles exercise two-tab receipt checks, ambiguous responses, and superseded retries. The standalone HTML view uses saved reports and evaluations. It has inline styling and no external assets.
+- `publication.py` maintains a persisted outbox. `sheets.py` writes and verifies a Google Sheets snapshot through an explicit operator-selected authorization. Workbook fixtures exercise two-tab receipt checks, ambiguous responses, and superseded retries. The standalone HTML view uses saved reports and evaluations.
+- `validated.py` reuses a paced G2A HTTPS connection and a streaming PowerShell supplier reader. The Windows client uses a fixed SSH job protocol. The optional systemd service shares the scanner lock and exposes sanitized receipts to the operator account.
 
 ## Directory guide
 
@@ -32,6 +33,8 @@ flowchart LR
 | `app/` | Engine, scanner modes, checkpoint, ledger, reference data, publication and fixture logic |
 | `app/deploy/` | Portable fixture seeding, state backup and reference benchmark exercise |
 | `app/tests/` | Applicable scanner, persistence, report, retry and reference regressions |
+| `desktop/` | Configurable Windows client and offline button fixtures |
+| `deploy/systemd/` | Generic hardened service and operator policy examples |
 | `scripts/` | Demo, synthetic seed generator, offline tests, HTML renderer and benchmark |
 | `docs/` | Architecture and measurement method |
 | `.github/workflows/` | Proposed Windows and Linux regression workflow |

@@ -1,4 +1,4 @@
-"""Atomic writes for the two scanner-managed Workbook tabs."""
+"""Atomic writes for the two scanner-managed Google Sheets tabs."""
 
 import re
 import time
@@ -9,12 +9,12 @@ from urllib.parse import quote
 
 import validated as v
 from engine import NEAR, WINDOWS, qualifying_tier, tier_rows
-from publication_errors import PublicationError
+from sheets_auth import GooglePublicationError, authorized_session
 
-ACTION = ["Market Product", "Supplier", "Supplier Product", "Purchase Cost (€)", "Available Quantity", "Buyer Rating",
+ACTION = ["G2A Product", "Supplier", "Supplier Product", "Purchase Cost (€)", "Available Quantity", "Buyer Rating",
           "Cheapest Retail Base (€)", "Expected Proceeds (€)", "Profit / Key (€)", "Margin %", "ROI %",
           "Sales 90d", "Commission", "Activation", "Last Checked", "Time Since Last Update"]
-DETAILS = ["Market Product", "Market ID", "Supplier", "Supplier Product", "Supplier Product ID", "Supplier Seller",
+DETAILS = ["G2A Product", "G2A ID", "Supplier", "Supplier Product", "Supplier Product ID", "Supplier Seller",
            "Offer ID", "Purchase Cost (€)", "Available Quantity", "Buyer Rating", "Rating Count",
            "Seller Orders", "Minimum Order Quantity", "Quantity Tier", "Expected Proceeds (€)", "Profit / Key (€)",
            "Margin %", "ROI %", "Tested Base (€)", "Commission", "Last Checked", "Time Since Last Update"]
@@ -38,25 +38,25 @@ TABS = {
 }
 HEADER_NOTES = {
     "Action Sheet": {
-        "Purchase Cost (€)": "Lowest qualifying supplier cost per key, including SampleSupplier’s 0.25% buyer fee.",
+        "Purchase Cost (€)": "Lowest qualifying supplier cost per key, including Keybin’s 0.25% buyer fee.",
         "Available Quantity": "Total instant stock in profitable supplier offers and quantity tiers. Each offer is counted once. See Supplier Details for tier prices and quantities.",
-        "Cheapest Retail Base (€)": "Lowest competing Market US retail base price, excluding your own seller account. The buyer’s checkout price can differ.",
-        "Expected Proceeds (€)": "Estimated seller proceeds per key after Market commission at the tested selling base. That base can differ from the cheapest retail base shown.",
-        "Commission": "STANDARD uses regular Market commission. A label such as ‘tested €8.30’ gives the selling base used to estimate proceeds.",
-        "Activation": "Whether the supplier key was independently verified to activate in the regions promised by the Market listing. UNVERIFIED means that check is still open, even for GLOBAL listings.",
+        "Cheapest Retail Base (€)": "Lowest competing G2A US retail base price, excluding your own seller account. The buyer’s checkout price can differ.",
+        "Expected Proceeds (€)": "Estimated seller proceeds per key after G2A commission at the tested selling base. That base can differ from the cheapest retail base shown.",
+        "Commission": "STANDARD uses regular G2A commission. A label such as ‘tested €8.30’ gives the selling base used to estimate proceeds.",
+        "Activation": "Whether the supplier key was independently verified to activate in the regions promised by the G2A listing. UNVERIFIED means that check is still open, even for GLOBAL listings.",
     },
     "Supplier Details": {
-        "Purchase Cost (€)": "Supplier cost per key for this order tier, including SampleSupplier’s 0.25% buyer fee.",
+        "Purchase Cost (€)": "Supplier cost per key for this order tier, including Keybin’s 0.25% buyer fee.",
         "Available Quantity": "Instant stock for this offer. Rows with the same Offer ID share that stock.",
-        "Expected Proceeds (€)": "Estimated seller proceeds per key after Market commission at the selling price shown in Tested Base (€).",
-        "Commission": "Commission used to estimate proceeds for this tier. STANDARD uses the regular Market commission.",
+        "Expected Proceeds (€)": "Estimated seller proceeds per key after G2A commission at the selling price shown in Tested Base (€).",
+        "Commission": "Commission used to estimate proceeds for this tier. STANDARD uses the regular G2A commission.",
     },
 }
 HEADER = 4
-MARKER = "market_wholesale_scanner_v1"
+MARKER = "g2a_wholesale_scanner_v1"
 WORKBOOK_TITLE = "Wholesale Opportunities"
 SETUP_TAB = "_Wholesale scanner setup_"
-SHEETS_API = "https://reports.example.invalid/workbooks"
+SHEETS_API = "https://sheets.googleapis.com/v4/spreadsheets"
 METADATA = "properties(title),sheets(properties(sheetId,title,gridProperties),developerMetadata,basicFilter,filterViews,conditionalFormats)"
 SCHEMA_MARKER = "wholesale_scanner_columns_v3"
 V2_SCHEMA_MARKER = "wholesale_scanner_columns_v2"
@@ -114,7 +114,7 @@ def quote_age(checked_at, valid_until):
 def product_link(sku, name):
     ascii_name = unicodedata.normalize("NFKD", name.casefold()).encode("ascii", "ignore").decode()
     slug = "-".join(re.findall(r"[a-z0-9]+", ascii_name))
-    return f"https://market.example.invalid/{slug}-i{sku}"
+    return f"https://www.g2a.com/{slug}-i{sku}"
 
 
 def timestring(at):
@@ -452,12 +452,12 @@ def publication_requests(report, sheet_data, grid):
 
 
 class SheetsPublisher:
-    def __init__(self, spreadsheet_id, session):
+    def __init__(self, spreadsheet_id, session=None):
         if re.fullmatch(r"[A-Za-z0-9_-]{15,150}", spreadsheet_id) is None:
-            raise ValueError("Provide the Workbook ID from its URL")
-        self.session = session
+            raise ValueError("Provide the Google spreadsheet ID from its URL")
+        self.session = session if session is not None else authorized_session()
         self.api = SHEETS_API + "/" + quote(spreadsheet_id, safe="")
-        self.url = "https://reports.example.invalid/view/" + spreadsheet_id + "/edit"
+        self.url = "https://docs.google.com/spreadsheets/d/" + spreadsheet_id + "/edit"
 
     @staticmethod
     def create(session):
@@ -465,16 +465,16 @@ class SheetsPublisher:
                                 "sheets": [{"properties": {"sheetId": 0, "title": SETUP_TAB}}]},
                                 timeout=25, allow_redirects=False)
         if response.status_code != 200:
-            raise ValueError(f"Workbook creation failed (HTTP {response.status_code})")
+            raise ValueError(f"Google spreadsheet creation failed (HTTP {response.status_code})")
         workbook_id = response.json().get("spreadsheetId", "")
         if not isinstance(workbook_id, str) or re.fullmatch(r"[A-Za-z0-9_-]{15,150}", workbook_id) is None:
-            raise ValueError("Workbook did not return a valid spreadsheet ID")
+            raise ValueError("Google did not return a valid spreadsheet ID")
         return workbook_id
 
     def metadata(self):
         response = self.session.get(self.api, params={"fields": METADATA}, timeout=20, allow_redirects=False)
         if response.status_code != 200:
-            raise PublicationError.response("metadata_read", response)
+            raise GooglePublicationError.response("metadata_read", response)
         return response.json()
 
     def publish(self, report, active, lost, *, attempts=4):
@@ -492,22 +492,22 @@ class SheetsPublisher:
                     return self.url
             delay = v.retry_delay(response.status_code, response.headers.get("Retry-After"), attempt)
             if delay is None or attempt == attempts - 1:
-                raise PublicationError.response(operation, response)
+                raise GooglePublicationError.response(operation, response)
             # Re-read metadata after a write response that might follow a committed update.
             time.sleep(delay)
 
     def verify(self):
-        """Read back the structure and a bounded sample of rendered cells from the workbook transport."""
+        """Read back the structure and a bounded sample of rendered cells from Google."""
         meta = self.metadata()
         managed = managed_tabs(meta.get("sheets", []))
         if not TABS.keys() <= managed.keys():
-            raise ValueError("Workbook is missing one or both scanner-managed tabs")
+            raise ValueError("Google Sheets is missing one or both scanner-managed tabs")
         fields = "sheets(properties(title),data(startRow,rowData(values(formattedValue,effectiveValue,userEnteredValue,hyperlink,userEnteredFormat,note))))"
         ranges = [f"'{title}'!A1:{column_letter(len(columns)-1)}12" for title, (columns, _) in TABS.items()]
         response = self.session.get(self.api, params={"fields": fields, "ranges": ranges, "includeGridData": "true"},
                                     timeout=20, allow_redirects=False)
         if response.status_code != 200:
-            raise ValueError(f"Workbook read-back failed (HTTP {response.status_code})")
+            raise ValueError(f"Google Sheets read-back failed (HTTP {response.status_code})")
         result = {"title": meta.get("properties", {}).get("title"), "tabs": {}}
         for tab in response.json().get("sheets", []):
             title = tab["properties"]["title"]
@@ -516,12 +516,12 @@ class SheetsPublisher:
             rows = (tab.get("data") or [{}])[0].get("rowData", [])
             cells = [row.get("values", []) for row in rows]
             if len(cells) <= HEADER or [c.get("formattedValue") for c in cells[HEADER]] != TABS[title][0]:
-                raise ValueError(f"Workbook header read-back failed for {title}")
+                raise ValueError(f"Google Sheets header read-back failed for {title}")
             header = cells[HEADER][0].get("userEnteredFormat", {})
             if not header.get("textFormat", {}).get("bold") or not managed[title].get("basicFilter"):
-                raise ValueError(f"Workbook formatting read-back failed for {title}")
+                raise ValueError(f"Google Sheets formatting read-back failed for {title}")
             if any("errorValue" in c.get("effectiveValue", {}) for row in cells for c in row):
-                raise ValueError(f"Workbook reported a formula error in {title}")
+                raise ValueError(f"Google Sheets reported a formula error in {title}")
             sample_rows = [row for row in cells[HEADER + 1:] if row and row[0].get("formattedValue")]
             rules = managed[title].get("conditionalFormats", [])
             cost_col = 3 if title == "Action Sheet" else 7
@@ -535,7 +535,7 @@ class SheetsPublisher:
                 "headers": len(TABS[title][0]), "frozen_rows": managed[title]["properties"]["gridProperties"].get("frozenRowCount", 0),
                 "promotion": cells[2][0].get("formattedValue", ""), "visible_sample_rows": len(sample_rows),
                 "stale_sample_rows": sum(row[freshness].get("formattedValue", "").startswith("Stale") for row in sample_rows if len(row) > freshness),
-                "product_links": sum(url.startswith("https://market.example.invalid/") for url in urls),
+                "product_links": sum(url.startswith("https://www.g2a.com/") for url in urls),
                 "currency_sample_rows": sum(len(row) > cost_col and row[cost_col].get("userEnteredFormat", {})
                                             .get("numberFormat", {}).get("type") == "CURRENCY" for row in sample_rows),
                 "pricing_note_samples": sum(len(row) > proceeds_col and bool(row[proceeds_col].get("note"))
@@ -543,7 +543,7 @@ class SheetsPublisher:
                 "conditional_rules": len(rules), "nonpositive_rule": red_rule,
             }
         if result["tabs"].keys() != TABS.keys():
-            raise ValueError("Workbook read-back did not return both tabs")
+            raise ValueError("Google Sheets read-back did not return both tabs")
         return result
 
     def read_receipt(self, operation="receipt_read"):
@@ -552,27 +552,27 @@ class SheetsPublisher:
             timeout=20, allow_redirects=False,
         )
         if response.status_code != 200:
-            raise PublicationError.response(operation, response)
+            raise GooglePublicationError.response(operation, response)
         values = response.json().get("valueRanges", [])
         observed = {}
         for item in values:
             name, _, selection = item.get("range", "").rpartition("!")
             rows = item.get("values")
             if selection != "A2" or name.strip("'") not in TABS:
-                raise PublicationError(operation, "incomplete_receipt")
+                raise GooglePublicationError(operation, "incomplete_receipt")
             observed[name.strip("'")] = rows[0][0] if rows and rows[0] else ""
         if len(values) != len(TABS) or observed.keys() != TABS.keys():
-            raise PublicationError(operation, "incomplete_receipt")
+            raise GooglePublicationError(operation, "incomplete_receipt")
         markers = [re.match(r"^Scanner run ([a-zA-Z0-9_-]+) • ", str(value)) for value in observed.values()]
         if not any(markers):
             return None
         if not all(markers) or len({marker[1] for marker in markers}) != 1:
-            raise PublicationError(operation, "mismatched_tabs")
+            raise GooglePublicationError(operation, "mismatched_tabs")
         return markers[0][1]
 
     def verify_receipt(self, receipt):
         if self.read_receipt("receipt_verify") != receipt:
-            raise PublicationError("receipt_verify", "snapshot_unverified")
+            raise GooglePublicationError("receipt_verify", "snapshot_unverified")
 
 
 def publication_marker(receipt):

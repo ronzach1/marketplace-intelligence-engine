@@ -24,7 +24,7 @@ def report(run, status="PARTIAL", checked=1, unresolved=0):
     return {"id": run, "started_at": stamp, "finished_at": stamp, "status": status,
             "mode": "full-scan", "coverage": {"checked": checked, "unchecked": 25,
                                              "incomplete_or_unverified": unresolved},
-            "message": "Fixture", "promotions": [], "promotion_source_url": "https://market.example.invalid"}
+            "message": "Fixture", "promotions": [], "promotion_source_url": "https://www.g2a.com"}
 
 
 def profile(state):
@@ -65,7 +65,7 @@ class PublicationAcceptance(unittest.TestCase):
             state = Path(folder)
             history = History(state)
             job = Job("retry-publication", profile(state))
-
+            job.authorize()
             job.write_receipt = Mock()
             workbook = Workbook()
             publisher = sheets.SheetsPublisher(job.workbook, workbook)
@@ -76,16 +76,16 @@ class PublicationAcceptance(unittest.TestCase):
                 history.save(old, [active], [], before_commit=lambda db: (
                     record_losses(db, [active], []), publication.enqueue(db, old, "a" * 32)))
                 history.save(new, [active], [], before_commit=lambda db: publication.enqueue(db, new, "b" * 32))
-                token_error = sheets.PublicationError("token_refresh", "invalid_grant", 400)
+                token_error = sheets.GooglePublicationError("token_refresh", "invalid_grant", 400)
                 denied = SimpleNamespace(status_code=403, json=lambda: {"error": {
                     "status": "PERMISSION_DENIED", "message": "PRIVATE-RESPONSE-FIXTURE"}})
                 with patch.object(publication, "SheetsPublisher", return_value=publisher):
                     with patch.object(workbook, "get", side_effect=token_error):
                         self.assertFalse(publication.publish_pending(job, history, engine.MIN_SUPPLIER_RATING))
-                    self.assertEqual(job.result["publication_error"], token_error.diagnostic())
+                    self.assertEqual(job.result["google_error"], token_error.diagnostic())
                     with patch.object(workbook, "get", return_value=denied):
                         self.assertFalse(publication.publish_pending(job, history, engine.MIN_SUPPLIER_RATING))
-                    self.assertEqual(job.result["publication_error"],
+                    self.assertEqual(job.result["google_error"],
                                      {"operation": "receipt_read", "code": "PERMISSION_DENIED", "http_status": 403})
                     self.assertNotIn("PRIVATE-RESPONSE-FIXTURE", str(job.result))
                     self.assertEqual(history.db.execute("SELECT COUNT(*) FROM publication_work").fetchone(), (2,))
@@ -101,7 +101,7 @@ class PublicationAcceptance(unittest.TestCase):
             state = Path(temp)
             history = History(state)
             job = Job("retry-publication", profile(state))
-
+            job.authorize()
             job.write_receipt = Mock()
             workbook = Workbook()
             api = ApiFixture()
@@ -167,7 +167,7 @@ class PublicationAcceptance(unittest.TestCase):
                     return data, [entry], []
 
                 from job_runner import OPERATIONS
-
+                job.authorize()
                 with patch.object(scanner, "execute", side_effect=execute) as narrow, \
                         patch.object(complete_scan, "complete", side_effect=execute) as full, \
                         patch.object(complete_scan, "archive_checkpoint") as archive, \
@@ -184,7 +184,7 @@ class PublicationAcceptance(unittest.TestCase):
             state = Path(folder)
             history = History(state)
             job = Job("retry-publication", profile(state))
-
+            job.authorize()
             job.write_receipt = Mock()
             workbook = Workbook()
             at = v.now()

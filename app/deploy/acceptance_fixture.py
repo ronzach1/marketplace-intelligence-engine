@@ -14,7 +14,7 @@ def product_name(sku):
 
 def inventory(sku):
     supplier, title, price = SKUS[sku]
-    return {"id": supplier, "name": f"{title} Steam Key GLOBAL", "marketplaceMappings": {"market": sku},
+    return {"id": supplier, "name": f"{title} Steam Key GLOBAL", "marketplaceProductIds": {"g2a": sku},
             "type": "key", "platform": {"code": "STEAM"}, "isReleased": True,
             "listings": [{"id": f"offer-{supplier}", "isActive": True, "activeStock": 15, "canDeliver": True,
                           "price": {"price": price, "currency": "EUR"},
@@ -29,8 +29,8 @@ def seed(folder):
     try:
         with staging.db:
             for sku, (supplier, name, _) in SKUS.items():
-                candidate = {"supplier": "SampleSupplier", "supplier_id": supplier, "market_id": sku,
-                             "market_name": product_name(sku), "supplier_name": f"{name} Steam Key GLOBAL"}
+                candidate = {"supplier": "Keybin", "supplier_id": supplier, "g2a_id": sku,
+                             "g2a_name": product_name(sku), "supplier_name": f"{name} Steam Key GLOBAL"}
                 candidates.append(candidate)
                 staging.db.execute("INSERT INTO tracked VALUES(?,?,?)", (sku, "positive", json.dumps([candidate])))
     finally:

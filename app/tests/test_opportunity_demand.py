@@ -14,14 +14,14 @@ from test_scanner import ApiFixture, evaluate
 
 class OpportunityDemandTests(unittest.TestCase):
     def test_two_inclusive_demand_gates_run_before_pricing(self):
-        for sales, expected in (({30: 11, 7: 4}, "STANDARD"), ({30: 10, 7: 4}, "Demand below threshold"),
-                                ({30: 11, 7: 3}, "Demand below threshold"), ({30: 11}, "Demand unverified")):
+        for sales, expected in (({30: 10, 7: 3}, "STANDARD"), ({30: 9, 7: 3}, "Demand below threshold"),
+                                ({30: 10, 7: 2}, "Demand below threshold"), ({30: 10}, "Demand unverified")):
             with self.subTest(sales=sales):
                 api = ApiFixture()
                 api.sales = sales
                 row = evaluate(api, tracked=True)
                 self.assertEqual(row["status"], expected)
-                self.assertEqual(any(call["request"] == "SampleSupplier individual" for call in api.calls), expected == "STANDARD")
+                self.assertEqual(any(call["request"] == "Keybin individual" for call in api.calls), expected == "STANDARD")
 
     def test_inclusive_margin_and_single_loss_on_positive_to_near(self):
         api = ApiFixture()
@@ -31,8 +31,8 @@ class OpportunityDemandTests(unittest.TestCase):
         self.assertGreater(row["near_profitable_stock"], 0)
         self.assertEqual(row["profitable_stock"], 0)
         tier = row["selection"][1]
-        self.assertTrue(engine.qualifying_tier({**tier, "current_margin_pct": engine.MIN_MARGIN}))
-        self.assertFalse(engine.qualifying_tier({**tier, "current_margin_pct": engine.MIN_MARGIN - v.D(".0001")}))
+        self.assertTrue(engine.qualifying_tier({**tier, "current_margin_pct": v.D("-5")}))
+        self.assertFalse(engine.qualifying_tier({**tier, "current_margin_pct": v.D("-5.0001")}))
         row.update(evaluation_complete=True, pricing_freshness="fresh")
         active, lost = apply_transitions([row], {row["sku"]: {"state": "positive"}})
         self.assertEqual(active, lost)

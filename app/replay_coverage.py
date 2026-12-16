@@ -9,7 +9,7 @@ from pathlib import Path
 import engine as e
 import validated as v
 from history import write_json
-from suppliers import MARKET_ID, SUPPLIER_ID, marketplace_title, read_catalog, title
+from suppliers import G2A_ID, SUPPLIER_ID, marketplace_title, read_catalog, title
 
 
 def read_json(path):
@@ -26,16 +26,16 @@ def load_targets(path):
         if not isinstance(target, dict):
             raise ValueError("Invalid target manifest entry")
         sku, candidates, sales = target.get("sku"), target.get("candidates"), target.get("archived_30d_sales")
-        if (not isinstance(sku, str) or not MARKET_ID.fullmatch(sku) or sku in queue
+        if (not isinstance(sku, str) or not G2A_ID.fullmatch(sku) or sku in queue
                 or type(sales) is not int or sales < e.MIN_SALES
                 or not isinstance(candidates, list) or not candidates
                 or not all(isinstance(candidate, dict) for candidate in candidates)
-                or not marketplace_title(target.get("archived_market_name"), candidates, sku)):
+                or not marketplace_title(target.get("archived_g2a_name"), candidates, sku)):
             raise ValueError("Target manifest contains an invalid or duplicate Market candidate")
         supplier_ids = set()
         for candidate in candidates:
             product = candidate.get("supplier_id")
-            if (candidate.get("supplier") != "SampleSupplier" or candidate.get("market_id") != sku
+            if (candidate.get("supplier") != "Keybin" or candidate.get("g2a_id") != sku
                     or not isinstance(product, str) or not SUPPLIER_ID.fullmatch(product) or product in supplier_ids):
                 raise ValueError("Target manifest contains an invalid or duplicate supplier mapping")
             supplier_ids.add(product)
@@ -96,7 +96,7 @@ def replay(run, demand_pages=None, market_catalog=None, freshness_minutes=10):
     catalog = read_catalog(run / "checkpoint" / "catalog.json.gz")
     catalog_by_id = defaultdict(list)
     for entry in catalog["entries"]:
-        catalog_by_id[entry["market_id"]].append(entry)
+        catalog_by_id[entry["g2a_id"]].append(entry)
     rows = read_json(run / "discovery-evaluations.json")
     evidence = read_json(run / "coverage.json")
     if len(rows) != len({row["sku"] for row in rows}) or len(rows) != evidence["coverage"]["checked"]:
@@ -112,8 +112,8 @@ def replay(run, demand_pages=None, market_catalog=None, freshness_minutes=10):
         source = marketplace.get(sku, {})
         metadata = {key: source[key] for key in ("platform", "deliveryType", "delivery_type", "type") if source.get(key)}
         if metadata:
-            entries = [{**entry, "market_metadata": {**metadata, **entry.get("market_metadata", {})}} for entry in entries]
-        cached = next((entry["market_name"] for entry in entries if entry.get("market_name")), "")
+            entries = [{**entry, "g2a_metadata": {**metadata, **entry.get("g2a_metadata", {})}} for entry in entries]
+        cached = next((entry["g2a_name"] for entry in entries if entry.get("g2a_name")), "")
         name = live_name or source.get("name") or cached
         identity = marketplace_title(name, entries, sku)
         if v.promo_active(row.get("term"), datetime.fromisoformat(row["checked_at"])) or any(
@@ -132,10 +132,10 @@ def replay(run, demand_pages=None, market_catalog=None, freshness_minutes=10):
             counts["recovered_with_supplier_title_match"] += any(
                 title(entry.get("supplier_name"), supplier=True, metadata={"platform": "Steam", "type": "key"}) == identity
                 for entry in entries)
-            candidates = [{**{key: entry[key] for key in ("supplier", "supplier_id", "market_id", "supplier_name",
-                                                         "market_metadata") if key in entry},
-                           "market_name": live_name} for entry in entries]
-            targets.append({"sku": sku, "archived_market_name": live_name, "archived_30d_sales": counts_30,
+            candidates = [{**{key: entry[key] for key in ("supplier", "supplier_id", "g2a_id", "supplier_name",
+                                                         "g2a_metadata") if key in entry},
+                           "g2a_name": live_name} for entry in entries]
+            targets.append({"sku": sku, "archived_g2a_name": live_name, "archived_30d_sales": counts_30,
                             "candidates": candidates})
         if historical_bound(row, sku in tracked, timedelta(minutes=freshness_minutes)):
             counts["products_with_proven_nonpositive_bound"] += 1
@@ -161,16 +161,16 @@ def replay(run, demand_pages=None, market_catalog=None, freshness_minutes=10):
         final_30d = -(-evidence["coverage"]["final_rechecks"] // e.DEMAND_BATCH_SIZE)
         display = 2 * -(-evidence["active_count"] // e.DEMAND_BATCH_SIZE)
         demand = ranked["pages"] + report["ranked_replay"]["modeled_fallback_requests"] + final_30d + display
-        cold = requests["Market demand"] - demand + counts["historical_simulation_calls_skippable"]
+        cold = requests["G2A demand"] - demand + counts["historical_simulation_calls_skippable"]
         report["request_savings_replay"] = {
             "baseline_marketplace_requests": sum(requests.values()),
-            "baseline_demand_requests": requests["Market demand"],
+            "baseline_demand_requests": requests["G2A demand"],
             "modeled_demand_requests": demand,
-            "demand_requests_avoided": requests["Market demand"] - demand,
+            "demand_requests_avoided": requests["G2A demand"] - demand,
             "simulation_requests_avoided": counts["historical_simulation_calls_skippable"],
-            "catalog_requests_avoided_if_cache_is_fresh": requests["SampleSupplier catalog"],
+            "catalog_requests_avoided_if_cache_is_fresh": requests["Keybin catalog"],
             "request_savings_before_new_pricing_cold": cold,
-            "request_savings_before_new_pricing_warm": cold + requests["SampleSupplier catalog"],
+            "request_savings_before_new_pricing_warm": cold + requests["Keybin catalog"],
         }
     return report, {"schema_version": 1, "source_run": evidence["id"], "targets": targets}
 
