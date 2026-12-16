@@ -1,6 +1,7 @@
 # Marketplace Intelligence Engine
 
 [![Linux, Windows, and security checks](https://github.com/ronzach1/marketplace-intelligence-engine-staging/actions/workflows/offline-regression.yml/badge.svg?branch=main)](https://github.com/ronzach1/marketplace-intelligence-engine-staging/actions/workflows/offline-regression.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
 A production-derived Keybin and G2A scanner for Steam-key resale research. It combines supplier stock and quantity tiers with marketplace demand and seller proceeds, tracks opportunities in SQLite, and publishes verified snapshots to Google Sheets when enabled. Quotes and availability are time-sensitive, and results are for human review.
 
@@ -56,4 +57,6 @@ See [live setup](docs/live-setup.md), [systemd deployment](deploy/systemd/README
 
 ![Windows operator client populated by its offline fixture](docs/screenshots/windows-desktop.png)
 
-See [third-party terms and attribution](docs/third-party.md) for the integration and distribution boundaries.
+## License
+
+The original project code and project-authored materials available for licensing are released under the [MIT License](LICENSE). Third-party dependencies, API documentation, marketplace data, and trademarks remain subject to their respective licenses, terms, and rights. See [third-party terms and attribution](docs/third-party.md).
