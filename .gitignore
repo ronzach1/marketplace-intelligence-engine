@@ -22,3 +22,4 @@ desktop-config.json
 connection.local.json
 ssh_config
 known_hosts*
+/ci-output/

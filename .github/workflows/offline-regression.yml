@@ -9,6 +9,36 @@ permissions:
   contents: read
 
 jobs:
+  security:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Scan full Git history and working tree
+        shell: bash
+        run: |
+          version=8.28.0
+          archive="gitleaks_${version}_linux_x64.tar.gz"
+          base="https://github.com/gitleaks/gitleaks/releases/download/v${version}"
+          cd "$RUNNER_TEMP"
+          curl --fail --silent --show-error --location --retry 3 --remote-name "$base/$archive"
+          curl --fail --silent --show-error --location --retry 3 --remote-name "$base/gitleaks_${version}_checksums.txt"
+          grep -F " $archive" "gitleaks_${version}_checksums.txt" > gitleaks.sha256
+          sha256sum --check gitleaks.sha256
+          tar -xzf "$archive" gitleaks
+          cd "$GITHUB_WORKSPACE"
+          "$RUNNER_TEMP/gitleaks" git --redact --log-opts="--all" .
+          "$RUNNER_TEMP/gitleaks" dir --redact .
+      - name: Audit optional Sheets dependency tree
+        run: |
+          python -m pip install pip-audit==2.10.0
+          python -m pip_audit --strict --requirement app/requirements-sheets.txt
   linux:
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -20,11 +50,24 @@ jobs:
         with:
           python-version: '3.12'
       - run: python -m pip install -r app/requirements-sheets.txt
-      - name: Test and run the demo without a network interface
+      - name: Test, generate the demo, and exercise the benchmark offline
         shell: bash
         run: |
-          sudo unshare --net -- runuser -u "$(id -un)" -- "$(command -v python)" -B scripts/run_offline_tests.py
-          sudo unshare --net -- runuser -u "$(id -un)" -- "$(command -v python)" -B scripts/run_demo.py
+          mkdir -p ci-output
+          runner="$(command -v python)"
+          sudo unshare --net -- runuser -u "$(id -un)" -- "$runner" -B scripts/run_offline_tests.py
+          sudo unshare --net -- runuser -u "$(id -un)" -- "$runner" -B scripts/run_demo.py --output ci-output/demo
+          sudo unshare --net -- runuser -u "$(id -un)" -- "$runner" -B scripts/benchmark_reference.py --runs 1 > ci-output/reference-benchmark.json
+          cmp docs/demo/index.html ci-output/demo/report.html
+      - uses: actions/upload-artifact@v4
+        with:
+          name: synthetic-demo-linux
+          path: |
+            ci-output/demo/report.html
+            ci-output/demo/results.json
+            ci-output/reference-benchmark.json
+          if-no-files-found: error
+          retention-days: 30
   windows:
     runs-on: windows-latest
     timeout-minutes: 10
@@ -37,7 +80,9 @@ jobs:
           python-version: '3.12'
       - run: python -m pip install -r app/requirements-sheets.txt
       - run: python -B scripts/run_offline_tests.py
-      - run: python -B scripts/run_demo.py
+      - run: python -B scripts/run_demo.py --output ci-output/demo
+      - name: Exercise the reference benchmark
+        run: python -B scripts/benchmark_reference.py --runs 1
       - name: Exercise desktop buttons without a connection
         shell: pwsh
         run: |

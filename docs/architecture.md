@@ -38,3 +38,13 @@ flowchart LR
 | `scripts/` | Demo, synthetic seed generator, offline tests, HTML renderer and benchmark |
 | `docs/` | Architecture and measurement method |
 | `.github/workflows/` | Proposed Windows and Linux regression workflow |
+
+
+## Decisions and trade-offs
+
+| Decision | Why it matters | Trade-off |
+| --- | --- | --- |
+| Checkpoint and ledger are separate | Interruption recovery can reuse verified work while the ledger retains prior decisions and quote times. | Resume checks policy and input content fingerprints. An input change requires a fresh scan or the original inputs. |
+| Use ranked coverage and filtered reads | Cheap demand evidence reduces pricing requests and gives the independent reference catalog a reusable input. | A truncated rank leaves lower membership unknown. Filtered and fresh individual checks remain necessary for trading decisions. |
+| Keep incomplete pricing visible | A prior quote helps review a temporarily unresolved product. | Displayed evidence carries its original time and cannot count as a new actionable opportunity or close a prior position when fresh evidence is absent. |
+| Verify both tabs before acknowledging publication | A lost response can follow a successful remote write. Two consistent markers prevent duplicate publication and loss alerts. | Retry reconciles the remote marker with saved work. A failure can leave publication pending while the scan is already complete. |

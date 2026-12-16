@@ -1,0 +1,8 @@
+# Third-party terms and attribution
+
+- **G2A.** The independently authored client uses seller OAuth, ranked demand, offer reads, and pricing simulation. Review platform terms, documented limits, and any seller-specific agreement before live use. The project links to vendor documentation and ships generated observations. [G2A terms](https://www.g2a.com/terms-and-conditions) · [Seller API guide](https://www.g2a.com/integration-api/documentation/import/)
+- **Keybin.** API access and its documentation require an approved, verified account. The implementation expects operator-supplied request templates. Consult your API agreement before using or redistributing gated material. Brand names identify supported integrations. [Keybin API access](https://keybin.net/digital-codes-api/) · [Keybin terms](https://keybin.net/terms-of-service/)
+- **Google Sheets.** Live publication requires operator-owned authorization and a workbook destination. The optional Google auth clients are installed from their package distributions and declare Apache-2.0. Preserve applicable license and notice files if you distribute packages or bundle their dependencies. This repository ships source and generates a synthetic report. [Google APIs Terms](https://developers.google.com/terms) · [Workspace developer policy](https://developers.google.com/workspace/workspace-api-user-data-developer-policy) · [google-auth](https://pypi.org/project/google-auth/) · [google-auth-oauthlib](https://pypi.org/project/google-auth-oauthlib/)
+- The runtime and CI use separately obtained tools. Their upstream licenses govern redistribution of those tools. Review exact versions and notices before adding any runtime bundle, assets, or third-party code.
+
+The project license is pending owner approval.

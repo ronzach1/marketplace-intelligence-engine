@@ -10,3 +10,4 @@ Host marketplace-engine
     ConnectTimeout 8
     ServerAliveInterval 5
     ServerAliveCountMax 2
+    ClearAllForwardings yes

@@ -1,10 +1,17 @@
-param([switch] $StatusOnly, [switch] $LayoutCheck)
+param([switch] $StatusOnly, [switch] $LayoutCheck, [string] $FixtureScreenshot)
 
 $ErrorActionPreference = 'Stop'
+if (($FixtureScreenshot -and !$LayoutCheck) -or ($LayoutCheck -and $StatusOnly)) {
+    throw 'Fixture screenshots require LayoutCheck without StatusOnly.'
+}
+$publicationEnabled = $true
 $workbook = 'https://docs.google.com/spreadsheets/d/layout_fixture_workbook/edit'
 if (!$LayoutCheck) {
     $config = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'desktop-config.json') -Raw | ConvertFrom-Json
-    if ($config.workbook_id -notmatch '^[A-Za-z0-9_-]{15,150}$' -or
+    $publicationEnabled = if ($null -eq $config.publication_enabled) { [bool]$config.workbook_id }
+        elseif ($config.publication_enabled -is [bool]) { $config.publication_enabled }
+        else { throw 'publication_enabled must be a JSON boolean.' }
+    if (($publicationEnabled -and $config.workbook_id -notmatch '^[A-Za-z0-9_-]{15,150}$') -or
         $config.ssh_target -notmatch '^[a-zA-Z_][a-zA-Z0-9_-]*@[a-zA-Z0-9][a-zA-Z0-9._-]*$') {
         throw 'Invalid workbook or SSH target configuration.'
     }
@@ -32,12 +39,12 @@ $modes = [ordered]@{
     'complete-scan' = 'Complete Scan'
     'promotion-scan' = 'Promotion Scan'
 }
-$statusModes = @($modes.Keys) + @('targeted-scan','canary','canary-publish','google-read','retry-publication')
+$statusModes = @($modes.Keys) + @('retry-publication')
 $workloads = @{
-    'quick-refresh' = 'Rechecks tracked opportunities and publishes verified results to both managed tabs. Usually a few minutes.'
-    'incremental-scan' = 'Checks tracked products and limited discovery candidates. Saves the scan and publishes verified results.'
-    'complete-scan' = 'Scans the full catalog, rechecks the shortlist and publishes verified results. Administrator approval required.'
-    'promotion-scan' = 'Checks promotions and tracked products. Saves the scan and publishes verified results.'
+    'quick-refresh' = 'Rechecks tracked opportunities and saves the results.'
+    'incremental-scan' = 'Checks tracked products and a limited set of discovery candidates.'
+    'complete-scan' = 'Scans the full catalog and rechecks the shortlist. An administrator starts this operation.'
+    'promotion-scan' = 'Checks promotions and tracked products, then saves the results.'
 }
 $stageNames = @{
     authorization='Checking authorization'; lock='Acquiring scanner lock'; scanner_setup='Preparing scanner';
@@ -52,7 +59,7 @@ $stageNames = @{
 }
 $outcomeNames = @{
     verified_results_published='Published and verified on Action Sheet and Supplier Details';
-    scan_completed='Scan completed and saved locally'; partial_scan='Partial scan saved. Existing publication preserved';
+    scan_completed='Scan completed and saved locally'; partial_scan='Partial scan saved locally';
     publication_failed='Publication failed or could not be verified'; marketplace_denied='Marketplace access was denied';
     blocked='Start rejected'; rejected='Start rejected'; busy='Another scan has the scanner lock'; failed='Job failed'
 }
@@ -88,7 +95,7 @@ function Button($text,$left,$top,$width,$height) {
     return $button
 }
 
-$null = Label 'Wholesale Scanner' 22 18 670 26 $true
+$null = Label 'Marketplace Intelligence Engine' 22 18 670 26 $true
 $scanButtons = @()
 $y = 60
 foreach ($mode in $modes.Keys) {
@@ -107,7 +114,7 @@ $null = Label 'Last verified spreadsheet publication' 22 455 670 24 $true
 $publicationLabel = Label 'Waiting for publication status...' 22 483 670 42
 $statusButton = Button 'Check status' 22 549 112 34
 $lastButton = Button 'Refresh results' 143 549 111 34
-$openButton = Button 'Open production workbook' 263 549 203 34
+$openButton = Button 'Open workbook' 263 549 203 34
 $retryButton = Button 'Retry publication' 477 549 117 34
 $exitButton = Button 'Exit' 605 549 87 34
 $openWorkbook = { param($url) Start-Process $url }
@@ -163,7 +170,8 @@ function Display-Receipt($row) {
 function Update-Controls {
     $idle = !$script:pending -and !$script:watch -and !$script:running -and $script:queue.Count -eq 0
     foreach ($button in $scanButtons) { $button.Enabled = $idle }
-    $retryButton.Enabled = $idle
+    $retryButton.Enabled = $idle -and $publicationEnabled
+    $openButton.Enabled = $publicationEnabled
     $statusButton.Enabled = !$script:pending -and !$script:running -and $script:queue.Count -eq 0
 }
 function Queue-Command($text,$done) {
@@ -185,12 +193,16 @@ function Receive-Summary($reply,$request) {
         $result = if ($scan.scan -eq 'partial') { 'Partial scan saved' } else { 'Scan saved' }
         $lastLabel.Text = "$($modes[[string] $scan.operation]) - $result`r`n$when   Products checked: $($scan.checked)"
     } else { $lastLabel.Text = 'No completed scan receipt is available.' }
+    if (!$publicationEnabled) {
+        $publicationLabel.Text = 'Publication is disabled in this desktop configuration.'
+        return
+    }
     $published = $reply.last_verified_publication
     if ($published) {
         $stamp = if ($published.published_at) { $published.published_at } else { $published.finished_at }
         $when = [DateTimeOffset]::Parse($stamp).ToLocalTime().ToString('g')
         $publicationLabel.Text = "$when - Action Sheet and Supplier Details verified"
-    } else { $publicationLabel.Text = 'No verified production publication receipt is available.' }
+    } else { $publicationLabel.Text = 'No verified publication receipt is available.' }
 }
 function Set-Watch($mode,$previous,$alreadyRunning) {
     $script:watch = @{ Mode=$mode; Previous=$previous; Seen=$alreadyRunning; Deadline=[datetime]::UtcNow.AddSeconds(60) }
@@ -236,6 +248,7 @@ function Receive-Watch($reply,$request) {
     Update-Controls
 }
 function Start-Mode($mode) {
+    if ($mode -eq 'retry-publication' -and !$publicationEnabled) { return }
     if ($mode -in @('incremental-scan','promotion-scan') -and !(& $confirmScan $mode)) {
         return
     }
@@ -323,11 +336,11 @@ if ($LayoutCheck) {
     function Send-SummaryFixture {
         $request = $script:queue.Dequeue()
         if ($request.Text -ne 'status desktop-summary') { throw 'Expected a read-only summary request.' }
-        $scan = [pscustomobject]@{operation='incremental-scan';scan='partial';checked=56;scan_finished_at='2026-12-03T11:00:00Z'}
+        $scan = [pscustomobject]@{operation='incremental-scan';scan='partial';checked=7;scan_finished_at='2026-12-03T11:00:00Z'}
         $pub = [pscustomobject]@{published_at='2026-12-02T10:00:00Z';publication='verified'}
         & $request.Done ([pscustomobject]@{state='summary';last_completed_scan=$scan;last_verified_publication=$pub}) $request
     }
-    if ($scanButtons.Count -ne 4 -or $statusModes.Count -ne 9) { throw 'Launcher layout invalid.' }
+    if ($scanButtons.Count -ne 4 -or ($statusModes -join ',') -ne 'quick-refresh,incremental-scan,complete-scan,promotion-scan,retry-publication') { throw 'Launcher layout invalid.' }
     $script:confirmed = @()
     $confirmScan = { param($mode) $script:confirmed += $mode; $true }
     foreach ($button in $scanButtons) {
@@ -348,7 +361,7 @@ if ($LayoutCheck) {
         Receive-Watch ([pscustomobject]@{operation=$mode;state='running';stage='discovery_pricing'}) $null
         if ($currentLabel.Text -notmatch 'Evaluating discovery candidates') { throw 'Phase label missing.' }
         Receive-Watch ([pscustomobject]@{operation=$mode;state='finished';job_id='fixture';
-            outcome='scan_completed';finished_at='2026-12-03T10:00:00Z';checked=56;marketplace_attempts=183}) $null
+            outcome='scan_completed';finished_at='2026-12-03T10:00:00Z';checked=7;marketplace_attempts=183}) $null
         Send-SummaryFixture
         Update-Controls
         if ($script:watch -or $script:queue.Count) { throw "Repeated start for $mode." }
@@ -380,6 +393,28 @@ if ($LayoutCheck) {
     Click-Fixture $exitButton
     if ($script:fixtureUrl -ne $workbook -or !$script:closedWindow -or $script:queue.Count) {
         throw 'Open workbook or Exit did not invoke its action exactly once.'
+    }
+    $publicationEnabled = $false
+    Click-Fixture $lastButton
+    Send-SummaryFixture
+    Click-Fixture $retryButton
+    if ($script:queue.Count -or $retryButton.Enabled -or $openButton.Enabled -or
+        $publicationLabel.Text -notmatch 'Publication is disabled') {
+        throw 'Publication-disabled controls or messaging are incorrect.'
+    }
+    $publicationEnabled = $true
+    Click-Fixture $statusButton
+    Send-StatusFixture
+    if ($FixtureScreenshot) {
+        $form.Show()
+        $form.PerformLayout()
+        $form.Refresh()
+        [Windows.Forms.Application]::DoEvents()
+        $bitmap = New-Object Drawing.Bitmap($form.Width, $form.Height)
+        try {
+            $form.DrawToBitmap($bitmap, (New-Object Drawing.Rectangle(0,0,$bitmap.Width,$bitmap.Height)))
+            $bitmap.Save($FixtureScreenshot, [Drawing.Imaging.ImageFormat]::Png)
+        } finally { $bitmap.Dispose() }
     }
     $form.Dispose()
     'All nine desktop buttons passed offline fixtures, including Google-only retry, approval, declines, overlap, phase labels and separate receipts.'
