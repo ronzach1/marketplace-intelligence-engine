@@ -1,11 +1,13 @@
 # Marketplace Intelligence Engine
 
-[![Linux, Windows, and security checks](https://github.com/ronzach1/marketplace-intelligence-engine-staging/actions/workflows/offline-regression.yml/badge.svg?branch=main)](https://github.com/ronzach1/marketplace-intelligence-engine-staging/actions/workflows/offline-regression.yml)
+[![Linux, Windows, and security checks](https://github.com/ronzach1/marketplace-intelligence-engine/actions/workflows/offline-regression.yml/badge.svg?branch=main)](https://github.com/ronzach1/marketplace-intelligence-engine/actions/workflows/offline-regression.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
 A production-derived Keybin and G2A scanner for Steam-key resale research. It combines supplier stock and quantity tiers with marketplace demand and seller proceeds, tracks opportunities in SQLite, and publishes verified snapshots to Google Sheets when enabled. Quotes and availability are time-sensitive, and results are for human review.
 
 ## Try the offline demo
+
+**[Open the interactive synthetic demonstration](https://ronzach1.github.io/marketplace-intelligence-engine/demo/)**. It is a standalone report with no sign-in or external assets.
 
 Requires Python 3.12. From the repository root:
 
@@ -50,6 +52,10 @@ python -B scripts/benchmark_reference.py --runs 5
 ```
 
 The synthetic reference run processed **137 pages, 13,700 observations, and 8,400 members**. Five Windows 11 samples on Python 3.12.10 and SQLite 3.49.1 took **0.885–1.185 seconds**, median **1.029 seconds**, including lock exclusion and backup/restore. The [benchmark method](docs/benchmark.md) describes the timed work and its limits. CI runs the same exercise once per platform and compares the Linux-generated report with the committed demo.
+
+### Historical production recovery
+
+An isolated Linux recovery finalized **more than 25,000 saved evaluations** from an interrupted production checkpoint in **approximately 6.1 seconds**, with **approximately 183 MiB peak service memory**. It made zero marketplace requests and preserved the existing production ledger. The measurement covers finalizing saved evidence from a partial scan. The synthetic benchmark above measures the reference catalog separately. See [measurement conditions](docs/benchmark.md#historical-production-recovery).
 
 ## Configure live operation
 

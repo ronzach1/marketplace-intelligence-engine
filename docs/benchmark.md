@@ -7,3 +7,9 @@ The fixture should produce 137 pages, 13,700 recorded observations and 8,400 Ste
 ## Measured result
 
 A five-sample run on Windows 11 (AMD64, Intel Family 6 Model 186, Python 3.12.10, SQLite 3.49.1) returned **1.029, 1.061, 1.185, 0.960, and 0.885 seconds**. The median was **1.029 seconds**. Each sample used new temporary local state. Hosted CI runs one sample on each platform as a functional smoke test without a wall-time threshold.
+
+## Historical production recovery
+
+An isolated Linux recovery finalized more than 25,000 saved evaluations from an interrupted production checkpoint in approximately 6.1 seconds. Peak memory was approximately 183 MiB at the service cgroup. The original scan had partial coverage. The recovery made zero marketplace requests and preserved the existing production ledger. Repeating recovery produced no further ledger changes.
+
+These historical observations cover saved-evidence finalization. Live catalog collection, provider latency and end-to-end scan throughput were outside the measured phase. The fixture benchmark above is independently reproducible without production inputs.
