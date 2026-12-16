@@ -1,0 +1,6 @@
+/.venv/
+/demo-output/
+/build/
+/dist/
+**/__pycache__/
+*.pyc

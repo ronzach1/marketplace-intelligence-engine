@@ -1,0 +1,38 @@
+name: Offline regression
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Test and run the demo without a network interface
+        shell: bash
+        run: |
+          sudo unshare --net -- runuser -u "$(id -un)" -- "$(command -v python)" -B scripts/run_offline_tests.py
+          sudo unshare --net -- runuser -u "$(id -un)" -- "$(command -v python)" -B scripts/run_demo.py
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -B scripts/run_offline_tests.py
+      - run: python -B scripts/run_demo.py

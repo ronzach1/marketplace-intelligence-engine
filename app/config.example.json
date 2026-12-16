@@ -1,0 +1,16 @@
+{
+  "cost_reserve_eur": "0.32",
+  "freshness_minutes": 12,
+  "discovery_limit": 16,
+  "catalog_max_age_hours": 240,
+  "reference_min_monthly_sales": 16,
+  "minimum_supplier_rating": "3.85",
+  "market_withdrawal_fee_rate": "0.018",
+  "request_interval_seconds": 0.25,
+  "promotion_csv": "data/promotion.csv",
+  "panel_csv": "data/panel.csv",
+  "archive_csv": "data/archived-evaluations.csv",
+  "promotion_source_url": "https://market.example.invalid/terms",
+  "catalog_seed": "data/catalog.json.gz",
+  "bulk_csvs": []
+}
